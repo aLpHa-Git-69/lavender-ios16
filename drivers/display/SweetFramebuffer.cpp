@@ -162,6 +162,7 @@ public:
 	uint64_t      fScanPhys;      /* what VIG0 currently fetches */
 	uint32_t      fScanStride;
 	uint32_t      fBootSrc, fBootStride;
+	uint32_t      fFlushBits;
 	bool          directPresent(const uint8_t *rec);
 	void          scanFrom(uint64_t pa, uint32_t stride);
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
@@ -413,6 +414,7 @@ AppleCLCD::start(IOService *provider)
 	if (fVig0 != NULL && fCtl0 != NULL) {
 		fBootSrc = fVig0[0x14 / 4];
 		fBootStride = fVig0[0x24 / 4];
+		fFlushBits = 0x20001;
 		fScanPhys = fBootSrc;
 		fScanStride = fBootStride;
 		IOLog("SWEET FB: MDP VIG0 src %#x stride %u (boot), direct scanout ready\n",
@@ -450,6 +452,55 @@ AppleCLCD::start(IOService *provider)
 	}
 #elif defined(ARM64_BOARD_CONFIG_LAVENDER)
 	sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+	{
+		uint32_t mdpMode = 0;
+		(void)PE_parse_boot_argn("sweetmdp", &mdpMode, sizeof(mdpMode));
+		if (mdpMode != 0) {
+			/*
+			 * SDM660 MDSS MDP5 (base 0x0c900000, MDP +0x1000): probe ABL's active
+			 * continuous-splash pipe by matching SRC0_ADDR (+0x14) against fPhys.
+			 * sweetmdp=1: read-only probe log. sweetmdp=2: enable direct page-flip.
+			 */
+			static const struct {
+				const char *name;
+				uint64_t phys;
+				uint32_t flush;
+			} pipes[] = {
+				{ "VIG0", 0x0c905000ull, 0x20001u },
+				{ "VIG1", 0x0c907000ull, 0x20002u },
+				{ "RGB0", 0x0c915000ull, 0x20008u },
+				{ "RGB1", 0x0c917000ull, 0x20010u },
+				{ "DMA0", 0x0c925000ull, 0x20800u },
+				{ "DMA1", 0x0c927000ull, 0x21000u },
+			};
+			volatile uint32_t *ctl = (volatile uint32_t *)ml_io_map(0x0c902000ull, 0x1000);
+			for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
+				volatile uint32_t *p = (volatile uint32_t *)ml_io_map(pipes[i].phys, 0x1000);
+				if (p == NULL) {
+					continue;
+				}
+				uint32_t src = p[0x14 / 4];
+				uint32_t str = p[0x24 / 4];
+				IOLog("SWEET FB: SDM660 MDP5 %s src %#x stride %u\n", pipes[i].name, src, str);
+				if (src == (uint32_t)fPhys && ctl != NULL && fVig0 == NULL) {
+					fBootSrc = src;
+					fBootStride = str;
+					fScanPhys = src;
+					fScanStride = str;
+					fFlushBits = pipes[i].flush;
+					if (mdpMode >= 2) {
+						fVig0 = p;
+						fCtl0 = ctl;
+						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x)\n",
+						    pipes[i].name, fFlushBits);
+					} else {
+						IOLog("SWEET FB: SDM660 MDP5 matched %s (probe only; sweetmdp=2 enables flips)\n",
+						    pipes[i].name);
+					}
+				}
+			}
+		}
+	}
 #endif
 	uint32_t hz = 10;
 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
@@ -714,7 +765,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
 	fVig0[0x14 / 4] = (uint32_t)pa;
 	fVig0[0x24 / 4] = stride;
 	__asm__ volatile("dsb sy" ::: "memory");
-	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
+	fCtl0[0x18 / 4] = fFlushBits ? fFlushBits : 0x20001u; /* flush active pipe + CTL: latched at next vsync */
 	__asm__ volatile("dsb sy" ::: "memory");
 	fScanPhys = pa;
 	fScanStride = stride;

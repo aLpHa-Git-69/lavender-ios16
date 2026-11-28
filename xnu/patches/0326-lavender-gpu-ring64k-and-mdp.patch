@@ -1,0 +1,152 @@
+Subject: [PATCH] lavender: 64 KB GPU ringbuffer (8192-dword submits) and SDM660 MDP5 direct scanout
+
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -882,7 +882,7 @@
+ #define A5_CP_PFP_ME_CNTL       (0x0832u * 4)
+ #define A5_CP_PFP_INSTR_BASE    (0x0835u * 4)
+ #define A5_CP_ME_INSTR_BASE     (0x0838u * 4)
+-#define RING_BYTES              0x8000u
++#define RING_BYTES              0x10000u
+ #define UCODE_BYTES             0x5000u
+ 
+ static uint64_t ring_pa, rptr_pa, fence_pa, ucode_pm4_pa, ucode_pfp_pa;
+@@ -921,7 +921,7 @@
+ 	lav_announce("step 10: read the microcode files");
+ 	if (lav_load_ucode("a530_pm4.fw", &pm4_pa) ||
+ 	    lav_load_ucode("a530_pfp.fw", &pfp_pa) ||
+-	    lav_alloc(RING_BYTES, PAGE_MASK, &ring_va, &ring_pa) ||
++	    lav_alloc(RING_BYTES, RING_BYTES - 1, &ring_va, &ring_pa) ||
+ 	    lav_alloc(0x1000, PAGE_MASK, &rptr_va, &rptr_pa)) {
+ 		printf("LAVGPU: step 10: buffers not available\n");
+ 		return;
+@@ -941,7 +941,7 @@
+ 	wr(gpu, A5_CP_ME_INSTR_BASE, (uint32_t)pm4_pa);
+ 	wr(gpu, A5_CP_ME_INSTR_BASE + 4, (uint32_t)(pm4_pa >> 32));
+ 	/* ring: BUFSZ = log2(bytes/8) in bits 5:0, BLKSZ = log2(32/8) in bits 13:8 */
+-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8));
++	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8));
+ 	wr(gpu, A5_CP_RB_BASE, (uint32_t)ring_pa);
+ 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
+ 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
+@@ -1089,7 +1089,7 @@
+ 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
+ 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
+ 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
+-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
++	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8) | RB_NO_UPDATE);
+ 	printf("LAVGPU: RB_CNTL %08x CP_ADDR_MODE %08x\n", rd(gpu, A5_CP_RB_CNTL),
+ 	    rd(gpu, A5_CP_ADDR_MODE_CNTL));
+ 
+@@ -1186,7 +1186,7 @@
+ 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
+ 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
+ 	wr(gpu, A5_CP_RB_RPTR_ADDR + 4, (uint32_t)(rptr_pa >> 32));
+-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
++	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8) | RB_NO_UPDATE);
+ 	wr(gpu, A5_SECVID_TSB_CNTL, 0);
+ 	wr(gpu, A5_SECVID_TSB_BASE_LO, 0);
+ 	wr(gpu, A5_SECVID_TSB_BASE_LO + 4, 0);
+@@ -2755,7 +2755,7 @@
+ 	uint32_t seq;
+ 
+ 	*status = 0;
+-	if (!lav_svc_ready || count == 0 || count > 4096) {
++	if (!lav_svc_ready || count == 0 || count > 8192) {
+ 		*status = EINVAL;
+ 		return 0;
+ 	}
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -55,7 +55,7 @@
+ 
+ #define LAV_BUFFERS     256
+ #define LAV_BUFFER_MAX  (16ull << 20)
+-#define LAV_SUBMIT_MAX  16384           /* bytes of PM4 words in one stream */
++#define LAV_SUBMIT_MAX  32768           /* bytes of PM4 words in one stream (8192 dwords) */
+ 
+ struct lav_info {
+ 	uint32_t version, ready, submits, last_fence;
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -162,6 +162,7 @@
+ 	uint64_t      fScanPhys;      /* what VIG0 currently fetches */
+ 	uint32_t      fScanStride;
+ 	uint32_t      fBootSrc, fBootStride;
++	uint32_t      fFlushBits;
+ 	bool          directPresent(const uint8_t *rec);
+ 	void          scanFrom(uint64_t pa, uint32_t stride);
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -413,6 +414,7 @@
+ 	if (fVig0 != NULL && fCtl0 != NULL) {
+ 		fBootSrc = fVig0[0x14 / 4];
+ 		fBootStride = fVig0[0x24 / 4];
++		fFlushBits = 0x20001;
+ 		fScanPhys = fBootSrc;
+ 		fScanStride = fBootStride;
+ 		IOLog("SWEET FB: MDP VIG0 src %#x stride %u (boot), direct scanout ready\n",
+@@ -450,6 +452,55 @@
+ 	}
+ #elif defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 	sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++	{
++		uint32_t mdpMode = 0;
++		(void)PE_parse_boot_argn("sweetmdp", &mdpMode, sizeof(mdpMode));
++		if (mdpMode != 0) {
++			/*
++			 * SDM660 MDSS MDP5 (base 0x0c900000, MDP +0x1000): probe ABL's active
++			 * continuous-splash pipe by matching SRC0_ADDR (+0x14) against fPhys.
++			 * sweetmdp=1: read-only probe log. sweetmdp=2: enable direct page-flip.
++			 */
++			static const struct {
++				const char *name;
++				uint64_t phys;
++				uint32_t flush;
++			} pipes[] = {
++				{ "VIG0", 0x0c905000ull, 0x20001u },
++				{ "VIG1", 0x0c907000ull, 0x20002u },
++				{ "RGB0", 0x0c915000ull, 0x20008u },
++				{ "RGB1", 0x0c917000ull, 0x20010u },
++				{ "DMA0", 0x0c925000ull, 0x20800u },
++				{ "DMA1", 0x0c927000ull, 0x21000u },
++			};
++			volatile uint32_t *ctl = (volatile uint32_t *)ml_io_map(0x0c902000ull, 0x1000);
++			for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
++				volatile uint32_t *p = (volatile uint32_t *)ml_io_map(pipes[i].phys, 0x1000);
++				if (p == NULL) {
++					continue;
++				}
++				uint32_t src = p[0x14 / 4];
++				uint32_t str = p[0x24 / 4];
++				IOLog("SWEET FB: SDM660 MDP5 %s src %#x stride %u\n", pipes[i].name, src, str);
++				if (src == (uint32_t)fPhys && ctl != NULL && fVig0 == NULL) {
++					fBootSrc = src;
++					fBootStride = str;
++					fScanPhys = src;
++					fScanStride = str;
++					fFlushBits = pipes[i].flush;
++					if (mdpMode >= 2) {
++						fVig0 = p;
++						fCtl0 = ctl;
++						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x)\n",
++						    pipes[i].name, fFlushBits);
++					} else {
++						IOLog("SWEET FB: SDM660 MDP5 matched %s (probe only; sweetmdp=2 enables flips)\n",
++						    pipes[i].name);
++					}
++				}
++			}
++		}
++	}
+ #endif
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+@@ -714,7 +765,7 @@
+ 	fVig0[0x14 / 4] = (uint32_t)pa;
+ 	fVig0[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
++	fCtl0[0x18 / 4] = fFlushBits ? fFlushBits : 0x20001u; /* flush active pipe + CTL: latched at next vsync */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
+ 	fScanStride = stride;

@@ -55,7 +55,7 @@ enum {
 
 #define LAV_BUFFERS     256
 #define LAV_BUFFER_MAX  (16ull << 20)
-#define LAV_SUBMIT_MAX  16384           /* bytes of PM4 words in one stream */
+#define LAV_SUBMIT_MAX  32768           /* bytes of PM4 words in one stream (8192 dwords) */
 
 struct lav_info {
 	uint32_t version, ready, submits, last_fence;

@@ -882,7 +882,7 @@ step9_smmu_s1(void)
 #define A5_CP_PFP_ME_CNTL       (0x0832u * 4)
 #define A5_CP_PFP_INSTR_BASE    (0x0835u * 4)
 #define A5_CP_ME_INSTR_BASE     (0x0838u * 4)
-#define RING_BYTES              0x8000u
+#define RING_BYTES              0x10000u
 #define UCODE_BYTES             0x5000u
 
 static uint64_t ring_pa, rptr_pa, fence_pa, ucode_pm4_pa, ucode_pfp_pa;
@@ -921,7 +921,7 @@ step10_ucode_ring(void)
 	lav_announce("step 10: read the microcode files");
 	if (lav_load_ucode("a530_pm4.fw", &pm4_pa) ||
 	    lav_load_ucode("a530_pfp.fw", &pfp_pa) ||
-	    lav_alloc(RING_BYTES, PAGE_MASK, &ring_va, &ring_pa) ||
+	    lav_alloc(RING_BYTES, RING_BYTES - 1, &ring_va, &ring_pa) ||
 	    lav_alloc(0x1000, PAGE_MASK, &rptr_va, &rptr_pa)) {
 		printf("LAVGPU: step 10: buffers not available\n");
 		return;
@@ -941,7 +941,7 @@ step10_ucode_ring(void)
 	wr(gpu, A5_CP_ME_INSTR_BASE, (uint32_t)pm4_pa);
 	wr(gpu, A5_CP_ME_INSTR_BASE + 4, (uint32_t)(pm4_pa >> 32));
 	/* ring: BUFSZ = log2(bytes/8) in bits 5:0, BLKSZ = log2(32/8) in bits 13:8 */
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8));
+	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8));
 	wr(gpu, A5_CP_RB_BASE, (uint32_t)ring_pa);
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
@@ -1089,7 +1089,7 @@ step11_cp_start(void)
 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8) | RB_NO_UPDATE);
 	printf("LAVGPU: RB_CNTL %08x CP_ADDR_MODE %08x\n", rd(gpu, A5_CP_RB_CNTL),
 	    rd(gpu, A5_CP_ADDR_MODE_CNTL));
 
@@ -1186,7 +1186,7 @@ cp_bringup(void)
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
 	wr(gpu, A5_CP_RB_RPTR_ADDR + 4, (uint32_t)(rptr_pa >> 32));
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8) | RB_NO_UPDATE);
 	wr(gpu, A5_SECVID_TSB_CNTL, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO + 4, 0);
@@ -2755,7 +2755,7 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	uint32_t seq;
 
 	*status = 0;
-	if (!lav_svc_ready || count == 0 || count > 4096) {
+	if (!lav_svc_ready || count == 0 || count > 8192) {
 		*status = EINVAL;
 		return 0;
 	}
