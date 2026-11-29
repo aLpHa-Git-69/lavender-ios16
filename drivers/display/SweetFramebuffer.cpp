@@ -73,6 +73,7 @@ static void sweet_cons_show(void);
 class OSDictionary;
 static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #if defined(SWEET)
@@ -172,12 +173,18 @@ public:
 	IOBufferMemoryDescriptor *fFadeOrig;
 	/* kernel-drawn frames (console, fade) are double buffered like iOS's:
 	 * built in the back buffer, then the MDP flips to it at vsync */
-	IOBufferMemoryDescriptor *fFlip[2];
-	uint64_t      fFlipPhys[2];
+	IOBufferMemoryDescriptor *fFlip[3];
+	IOMemoryMap  *fFlipMap[3];
+	uint8_t      *fFlipWC[3];
+	uint64_t      fFlipPhys[3];
+	uint32_t      fFlipCount;
 	uint32_t      fFlipIdx;
+	uint32_t      fLiveIdx;
+	uint32_t      fBackIdx;
 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
+	uint32_t      nextFlipIdx(void);
 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
-	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
+	uint8_t      *backBuffer(void) { fBackIdx = nextFlipIdx(); return (uint8_t *)fFlip[fBackIdx]->getBytesNoCopy(); }
 	void          flipBack(void);
 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
 	uint64_t      fConsPhys;
@@ -493,22 +500,35 @@ AppleCLCD::start(IOService *provider)
 						fCtl0 = ctl;
 						if (mdpMode == 2) {
 							vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
-							for (int k = 0; k < 2; k++) {
+							uint32_t got = 0;
+							for (int k = 0; k < 3; k++) {
 								fFlip[k] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 								    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
 								fFlipPhys[k] = fFlip[k] ? fFlip[k]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
 								if (fFlipPhys[k] == 0 || fFlipPhys[k] + fsz > 0x100000000ull) {
 									OSSafeReleaseNULL(fFlip[k]);
 									fFlipPhys[k] = 0;
+									break;
 								}
+								sweet_dcache_flush((vm_offset_t)(uintptr_t)fFlip[k]->getBytesNoCopy(), (unsigned)fsz);
+								fFlipMap[k] = fFlip[k]->map(kIOMapWriteCombineCache);
+								fFlipWC[k] = fFlipMap[k] ? (uint8_t *)fFlipMap[k]->getVirtualAddress() : NULL;
+								got++;
 							}
-							if (fFlip[0] == NULL || fFlip[1] == NULL) {
-								OSSafeReleaseNULL(fFlip[0]);
-								OSSafeReleaseNULL(fFlip[1]);
-								fFlipPhys[0] = fFlipPhys[1] = 0;
+							if (got < 2) {
+								for (int k = 0; k < 3; k++) {
+									OSSafeReleaseNULL(fFlipMap[k]);
+									OSSafeReleaseNULL(fFlip[k]);
+									fFlipWC[k] = NULL;
+									fFlipPhys[k] = 0;
+								}
+								fFlipCount = 0;
 							} else {
-								IOLog("SWEET FB: SDM660 MDP5 double-buffered fFlip at %#llx / %#llx\n",
-								    fFlipPhys[0], fFlipPhys[1]);
+								fFlipCount = got;
+								fFlipIdx = 0;
+								fLiveIdx = 0;
+								IOLog("SWEET FB: SDM660 MDP5 %u-buffered WC fFlip at %#llx / %#llx / %#llx (wc=%d)\n",
+								    got, fFlipPhys[0], fFlipPhys[1], fFlipPhys[2], fFlipWC[0] != NULL);
 							}
 						}
 						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x, mode %u)\n",
@@ -1011,11 +1031,29 @@ AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
 	flipBack();
 }
 
+uint32_t
+AppleCLCD::nextFlipIdx(void)
+{
+	uint32_t cnt = fFlipCount ? fFlipCount : 2u;
+	if (cnt <= 2u) {
+		return fFlipIdx ^ 1u;
+	}
+	/* CTL_FLUSH clears to 0 when hardware VSync latches fFlipIdx as the live frame. */
+	if (fCtl0 != NULL && (fCtl0[0x18 / 4] & (fFlushBits ? fFlushBits : 0x20001u)) == 0) {
+		fLiveIdx = fFlipIdx;
+	}
+	uint32_t idx = (fFlipIdx + 1u) % cnt;
+	if (idx == fLiveIdx) {
+		idx = (idx + 1u) % cnt;
+	}
+	return idx;
+}
+
 /* Clean the back buffer and point the MDP at it (latched at its vsync). */
 void
 AppleCLCD::flipBack(void)
 {
-	uint32_t idx = fFlipIdx ^ 1;
+	uint32_t idx = fFlipCount >= 3u ? fBackIdx : (fFlipIdx ^ 1u);
 	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
 	scanFrom(fFlipPhys[idx], fRowBytes);
 	fFlipIdx = idx;
@@ -1024,7 +1062,24 @@ AppleCLCD::flipBack(void)
 void
 AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
 {
-	uint8_t *dst = backBuffer();
+	uint32_t idx = nextFlipIdx();
+	fBackIdx = idx;
+	if (fFlipWC[idx] != NULL) {
+		uint8_t *dst = fFlipWC[idx];
+		if (srcStride == fRowBytes) {
+			sweet_fb_copy_row(dst, src, (size_t)fRowBytes * fHeight);
+		} else {
+			size_t rowBytes = (size_t)fWidth * 4;
+			for (uint32_t y = 0; y < fHeight; y++) {
+				sweet_fb_copy_row(dst + (uint64_t)y * fRowBytes, src + (uint64_t)y * srcStride, rowBytes);
+			}
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		scanFrom(fFlipPhys[idx], fRowBytes);
+		fFlipIdx = idx;
+		return;
+	}
+	uint8_t *dst = (uint8_t *)fFlip[idx]->getBytesNoCopy();
 	if (srcStride == fRowBytes) {
 		memcpy(dst, src, (size_t)fRowBytes * fHeight);
 	} else {

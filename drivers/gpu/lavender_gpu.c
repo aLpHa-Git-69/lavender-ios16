@@ -2787,14 +2787,22 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	}
 	{
 		uint64_t spin_until;
-		clock_interval_to_deadline(250, NSEC_PER_USEC, &spin_until);
+		clock_interval_to_deadline(500, NSEC_PER_USEC, &spin_until);
 		while (mach_absolute_time() < spin_until) {
-			flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 			if (*f == seq) {
 				return seq;
 			}
 			__asm__ volatile("yield" ::: "memory");
 		}
+	}
+	for (int i = 0; i < 75; i++) {
+		uint64_t dl;
+		if (*f == seq) {
+			return seq;
+		}
+		clock_interval_to_deadline(200, NSEC_PER_USEC, &dl);
+		(void)assert_wait_deadline(&lav_chan, THREAD_UNINT, dl);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 	for (int i = 0; i < 10000; i++) {
 		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
