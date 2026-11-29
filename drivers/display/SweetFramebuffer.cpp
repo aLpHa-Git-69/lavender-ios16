@@ -555,27 +555,35 @@ AppleCLCD::start(IOService *provider)
 		}
 	}
 	{
-		uint32_t blOn = 0;
+		uint32_t blOn = 0, blLvl = 2200;
 		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
-		if (blOn && lavender_wled_init()) {
+		bool haveLvl = PE_parse_boot_argn("sweetbl_lvl", &blLvl, sizeof(blLvl));
+		if (blLvl < 16u) blLvl = 16u;
+		if (blLvl > 4095u) blLvl = 4095u;
+		if (lavender_wled_init()) {
 			fBlLock = IOLockAlloc();
-			fBlLevel = 1600;
+			fBlLevel = blLvl;
 			fBlSent = ~0u;
 			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
 			fWledReady = true;
-			setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
-			AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
-			if (bl != NULL && bl->init()) {
-				bl->fFB = this;
-				bl->setProperty("backlight-control", true);
-				bl->setProperty("brightness-nits", (unsigned long long)200, 32);
-				bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
-				if (bl->attach(this)) {
-					bl->registerService();
-					IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
-				}
+			if (haveLvl) {
+				(void)lavender_wled_set_brightness(blLvl);
 			}
-			OSSafeReleaseNULL(bl);
+			setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+			if (blOn) {
+				AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+				if (bl != NULL && bl->init()) {
+					bl->fFB = this;
+					bl->setProperty("backlight-control", true);
+					bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+					bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+					if (bl->attach(this)) {
+						bl->registerService();
+						IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
+					}
+				}
+				OSSafeReleaseNULL(bl);
+			}
 		}
 	}
 #endif

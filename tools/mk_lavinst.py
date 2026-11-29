@@ -5,6 +5,8 @@ Usage:
   mk_lavinst.py OUT DIR_SPEC... FILE_SPEC...
     DIR_SPEC:  dir:/path:0755
     FILE_SPEC: file:/path:0644:/local/host/file
+    RM_SPEC:   rm:/path
+    MV_SPEC:   mv:/old/path:/new/path
 """
 import hashlib
 import pathlib
@@ -38,6 +40,23 @@ def pack_archive(specs):
             buf += raw_path.ljust(PATH_FIELD, b"\0")
             buf += data
             buf += b"\0" * (-len(data) & 15)
+            nfiles += 1
+        elif kind_s == "rm":
+            _, dst = spec.split(":", 1)
+            raw_path = dst.encode("ascii")
+            assert len(raw_path) < PATH_FIELD, f"path too long: {dst}"
+            buf += struct.pack("<IIQ", 3, 0, 0)
+            buf += raw_path.ljust(PATH_FIELD, b"\0")
+            nfiles += 1
+        elif kind_s == "mv":
+            _, src_p, dst_p = spec.split(":", 2)
+            raw_src = src_p.encode("ascii")
+            raw_dst = dst_p.encode("ascii") + b"\0"
+            assert len(raw_src) < PATH_FIELD and len(raw_dst) <= PATH_FIELD
+            buf += struct.pack("<IIQ", 4, 0, len(raw_dst))
+            buf += raw_src.ljust(PATH_FIELD, b"\0")
+            buf += raw_dst
+            buf += b"\0" * (-len(raw_dst) & 15)
             nfiles += 1
         else:
             raise ValueError(f"unknown spec: {spec}")

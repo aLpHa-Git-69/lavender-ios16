@@ -1,0 +1,149 @@
+Subject: [PATCH 0339] lavender: ue0 kernel default route, lag-free WLED sleep/wake, and LAVINST1 unlink/rename
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9905,6 +9905,22 @@
+ 	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va,
+ 	           AT_FDCWD, UIO_SYSSPACE);
+ }
++
++int lav_kern_unlink(const char *path);
++int
++lav_kern_unlink(const char *path)
++{
++	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path),
++	           UIO_SYSSPACE, 0);
++}
++
++int lav_kern_rename(const char *from, const char *to);
++int
++lav_kern_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
+ 
+ static int
+ rmdirat_internal(vfs_context_t ctx, int fd, user_addr_t dirpath,
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1127,6 +1127,28 @@
+ 	}
+ 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+ 	printf("SWEET USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
++#if defined(KERNEL)
++	if (err == 0) {
++		struct rtentry;
++		extern int rtrequest(int req, struct sockaddr *dst, struct sockaddr *gateway,
++		    struct sockaddr *netmask, int flags, struct rtentry **ret_nrt);
++		struct sockaddr_in dst, gw, mask;
++		bzero(&dst, sizeof(dst));
++		dst.sin_len = sizeof(dst);
++		dst.sin_family = AF_INET;
++		bzero(&gw, sizeof(gw));
++		gw.sin_len = sizeof(gw);
++		gw.sin_family = AF_INET;
++		gw.sin_addr.s_addr = htonl(0xc0a80701); /* 192.168.7.1 */
++		bzero(&mask, sizeof(mask));
++		mask.sin_len = sizeof(mask);
++		mask.sin_family = AF_INET;
++		int rerr = rtrequest(1 /* RTM_ADD */, (struct sockaddr *)&dst,
++		    (struct sockaddr *)&gw, (struct sockaddr *)&mask,
++		    0x1 | 0x2 | 0x800 /* RTF_UP | RTF_GATEWAY | RTF_STATIC */, NULL);
++		printf("SWEET USB: ue0 default route -> 192.168.7.1 (err %d)\n", rerr);
++	}
++#endif
+ }
+ 
+ /*
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -2859,6 +2859,8 @@
+ 
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ extern int lav_kern_mkdir(const char *path, mode_t mode);
++extern int lav_kern_unlink(const char *path);
++extern int lav_kern_rename(const char *from, const char *to);
+ extern int sync_internal(void);
+ extern vnode_t rootvnode;
+ 
+@@ -2976,6 +2978,28 @@
+ 					nfiles++;
+ 				}
+ 			}
++		} else if (kind == 3) {
++			err = lav_kern_unlink(path);
++			if (err != 0 && err != ENOENT) {
++				printf("LAVINSTALL: unlink %s failed: %d\n", path, err);
++				errors++;
++			} else {
++				printf("LAVINSTALL: rm %s (err %d)\n", path, err);
++				nfiles++;
++			}
++		} else if (kind == 4) {
++			char dst[256];
++			size_t cp = dlen < sizeof(dst) - 1 ? (size_t)dlen : sizeof(dst) - 1;
++			memcpy(dst, p + off + 272, cp);
++			dst[cp] = '\0';
++			err = lav_kern_rename(path, dst);
++			if (err != 0 && err != ENOENT) {
++				printf("LAVINSTALL: rename %s -> %s failed: %d\n", path, dst, err);
++				errors++;
++			} else {
++				printf("LAVINSTALL: mv %s -> %s (err %d)\n", path, dst, err);
++				nfiles++;
++			}
+ 		} else {
+ 			printf("LAVINSTALL: bad record kind %u at 0x%llx\n",
+ 			    kind, (unsigned long long)off);
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -555,27 +555,35 @@
+ 		}
+ 	}
+ 	{
+-		uint32_t blOn = 0;
++		uint32_t blOn = 0, blLvl = 2200;
+ 		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
+-		if (blOn && lavender_wled_init()) {
++		bool haveLvl = PE_parse_boot_argn("sweetbl_lvl", &blLvl, sizeof(blLvl));
++		if (blLvl < 16u) blLvl = 16u;
++		if (blLvl > 4095u) blLvl = 4095u;
++		if (lavender_wled_init()) {
+ 			fBlLock = IOLockAlloc();
+-			fBlLevel = 1600;
++			fBlLevel = blLvl;
+ 			fBlSent = ~0u;
+ 			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+ 			fWledReady = true;
++			if (haveLvl) {
++				(void)lavender_wled_set_brightness(blLvl);
++			}
+ 			setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+-			AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+-			if (bl != NULL && bl->init()) {
+-				bl->fFB = this;
+-				bl->setProperty("backlight-control", true);
+-				bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+-				bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+-				if (bl->attach(this)) {
+-					bl->registerService();
+-					IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
++			if (blOn) {
++				AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++				if (bl != NULL && bl->init()) {
++					bl->fFB = this;
++					bl->setProperty("backlight-control", true);
++					bl->setProperty("brightness-nits", (unsigned long long)200, 32);
++					bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++					if (bl->attach(this)) {
++						bl->registerService();
++						IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
++					}
+ 				}
++				OSSafeReleaseNULL(bl);
+ 			}
+-			OSSafeReleaseNULL(bl);
+ 		}
+ 	}
+ #endif

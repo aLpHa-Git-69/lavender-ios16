@@ -2859,6 +2859,8 @@ lav_service_start(int selftest)
 
 extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
 extern int lav_kern_mkdir(const char *path, mode_t mode);
+extern int lav_kern_unlink(const char *path);
+extern int lav_kern_rename(const char *from, const char *to);
 extern int sync_internal(void);
 extern vnode_t rootvnode;
 
@@ -2975,6 +2977,28 @@ lav_install_from_ramdisk(void)
 					    path, (unsigned long long)dlen);
 					nfiles++;
 				}
+			}
+		} else if (kind == 3) {
+			err = lav_kern_unlink(path);
+			if (err != 0 && err != ENOENT) {
+				printf("LAVINSTALL: unlink %s failed: %d\n", path, err);
+				errors++;
+			} else {
+				printf("LAVINSTALL: rm %s (err %d)\n", path, err);
+				nfiles++;
+			}
+		} else if (kind == 4) {
+			char dst[256];
+			size_t cp = dlen < sizeof(dst) - 1 ? (size_t)dlen : sizeof(dst) - 1;
+			memcpy(dst, p + off + 272, cp);
+			dst[cp] = '\0';
+			err = lav_kern_rename(path, dst);
+			if (err != 0 && err != ENOENT) {
+				printf("LAVINSTALL: rename %s -> %s failed: %d\n", path, dst, err);
+				errors++;
+			} else {
+				printf("LAVINSTALL: mv %s -> %s (err %d)\n", path, dst, err);
+				nfiles++;
 			}
 		} else {
 			printf("LAVINSTALL: bad record kind %u at 0x%llx\n",
