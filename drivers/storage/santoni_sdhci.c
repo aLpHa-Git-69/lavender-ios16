@@ -4542,18 +4542,22 @@ sweet_cpul_rcg_update(volatile uint32_t *cmd)
 	return ETIMEDOUT;
 }
 
+extern bool lavender_spmi_boot_hook(void);
+
 static void
 sweet_cpul(void)
 {
 	uint32_t l = 0, oldl, mode, cfg;
 	vm_offset_t pll, rcg;
 	volatile uint32_t *p, *cmd, *cf;
+	bool raised_v = lavender_spmi_boot_hook();
+	uint32_t max_l = raised_v ? 0x5bu : 0x3au; /* 0x5b = 1747.2 MHz when SPMI rail raised */
 
 	if (!PE_parse_boot_argn("sweetcpul", &l, sizeof(l)) || l == 0) {
 		return;
 	}
-	if (l > 0x3a) {
-		l = 0x3a;
+	if (l > max_l) {
+		l = max_l;
 	}
 	pll = ml_io_map(0x17816000ull, 0x1000);
 	rcg = ml_io_map(0x17811000ull, 0x1000);

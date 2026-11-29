@@ -1,0 +1,343 @@
+Subject: [PATCH 0336] lavender: PM660L WLED hardware brightness & sleep/wake + SPMI v3 write/probe
+
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -43,6 +43,7 @@
+ /* lavender (SDM660, sdm660.dtsi spmi_bus; arbiter v3): PON 0x800 on PM660, Vol+ = PM660L GPIO7 */
+ #define KEYS_CORE_PA     0x0800f000u
+ #define KEYS_OBS_PA      0x09400000u
++#define KEYS_CHNLS_PA    0x08400000u
+ #define KEYS_CNFG_PA     0x0800a000u
+ #define KEYS_APID_MAP    0x800u          /* v2/v3 */
+ #define KEYS_CORE_SIZE   0x1000u         /* DT core size; table ends at 0xffc */
+@@ -350,5 +351,195 @@
+ 	    gmt ? "" : " (not Unix time: calendar from sweetrtc)");
+ 	return gmt;
+ }
++
++/*
++ * 0336: SPMI v3 write channel + PM660L WLED4 backlight (PPID 0x3d8 ctrl, 0x3d9 sink)
++ * + SPMI SMPS rail probe & safe voltage boost helper.
++ */
++static vm_offset_t
++keys_map_wr_chan(uint16_t apid)
++{
++	if (apid == KEYS_NO_APID) {
++		return 0;
++	}
++	return ml_io_map(KEYS_CHNLS_PA + KEYS_OBS_STRIDE * apid, 0x1000);
++}
++
++static bool
++keys_write(vm_offset_t chan, uint16_t addr, uint8_t val)
++{
++	if (chan == 0) {
++		return false;
++	}
++	uint32_t cmd = (0u << 27) | ((uint32_t)(addr & 0xffu) << 4); /* EXT_WRITEL, 1 byte */
++	*(volatile uint32_t *)(chan + 0x10u) = (uint32_t)val;        /* PMIC_ARB_WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)chan = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t st = keys_rd(chan, 0x08u);
++		if (st & 1u) {
++			return (st & 0x0eu) == 0;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++lavender_spmi_ensure(void)
++{
++	if (keys_core == 0) {
++		keys_core = ml_io_map(KEYS_CORE_PA, KEYS_CORE_SIZE);
++		keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
++	}
++	if (keys_core == 0 || keys_cnfg == 0) {
++		return false;
++	}
++	uint32_t version = keys_rd(keys_core, 0);
++	return version >= KEYS_ARB_MIN && version < KEYS_ARB_END;
++}
++
++static vm_offset_t wled_ctrl_rd, wled_ctrl_wr;
++static vm_offset_t wled_sink_rd, wled_sink_wr;
++static uint8_t wled_sink_mask = 0x0fu;
++static bool wled_inited, wled_ok;
++
++bool lavender_wled_init(void);
++bool lavender_wled_set_brightness(uint32_t level);
++bool lavender_wled_set_on(bool on);
++bool lavender_spmi_boot_hook(void);
++
++bool
++lavender_wled_init(void)
++{
++	if (wled_inited) {
++		return wled_ok;
++	}
++	wled_inited = true;
++	if (!lavender_spmi_ensure()) {
++		return false;
++	}
++	uint16_t capid = keys_find_apid(0x3d8u, KEYS_MAX_APIDS);
++	uint16_t sapid = keys_find_apid(0x3d9u, KEYS_MAX_APIDS);
++	if (capid == KEYS_NO_APID || sapid == KEYS_NO_APID) {
++		printf("SWEET WLED: APID not found (ctrl=%#x sink=%#x)\n", capid, sapid);
++		return false;
++	}
++	wled_ctrl_rd = keys_map_chan(capid);
++	wled_ctrl_wr = keys_map_wr_chan(capid);
++	wled_sink_rd = keys_map_chan(sapid);
++	wled_sink_wr = keys_map_wr_chan(sapid);
++	if (!wled_ctrl_rd || !wled_ctrl_wr || !wled_sink_rd || !wled_sink_wr) {
++		return false;
++	}
++	uint8_t en = 0, sink = 0;
++	(void)keys_read(wled_ctrl_rd, 0x46u, &en);
++	if (keys_read(wled_sink_rd, 0x46u, &sink) && (sink >> 4) != 0) {
++		wled_sink_mask = (uint8_t)(sink >> 4);
++	}
++	printf("SWEET WLED: PM660L ctrl apid=%u (en=%#x) sink apid=%u (curr=%#x mask=%#x)\n",
++	    capid, en, sapid, sink, wled_sink_mask);
++	wled_ok = true;
++	return true;
++}
++
++bool
++lavender_wled_set_brightness(uint32_t level)
++{
++	if (!wled_ok && !lavender_wled_init()) {
++		return false;
++	}
++	if (level > 4095u) {
++		level = 4095u;
++	}
++	if (level > 0u && level < 16u) {
++		level = 16u;
++	}
++	bool ok = true;
++	for (uint32_t s = 0; s < 4u; s++) {
++		if (!(wled_sink_mask & (1u << s))) {
++			continue;
++		}
++		uint16_t base = (uint16_t)(0x50u + s * 0x10u);
++		ok = keys_write(wled_sink_wr, (uint16_t)(base + 7u), (uint8_t)(level & 0xffu)) && ok;
++		ok = keys_write(wled_sink_wr, (uint16_t)(base + 8u), (uint8_t)((level >> 8) & 0x0fu)) && ok;
++	}
++	ok = keys_write(wled_sink_wr, 0x47u, wled_sink_mask) && ok;
++	delay(100);
++	ok = keys_write(wled_sink_wr, 0x47u, 0x00u) && ok;
++	return ok;
++}
++
++bool
++lavender_wled_set_on(bool on)
++{
++	if (!wled_ok && !lavender_wled_init()) {
++		return false;
++	}
++	uint8_t en = 0;
++	if (!keys_read(wled_ctrl_rd, 0x46u, &en)) {
++		return false;
++	}
++	en = on ? (uint8_t)(en | 0x80u) : (uint8_t)(en & ~0x80u);
++	return keys_write(wled_ctrl_wr, 0x46u, en);
++}
++
++bool
++lavender_spmi_boot_hook(void)
++{
++	uint32_t spmi_dump = 0, cpuv = 0, cpupp = 0;
++	(void)PE_parse_boot_argn("sweetspmi", &spmi_dump, sizeof(spmi_dump));
++	(void)PE_parse_boot_argn("sweetcpuv", &cpuv, sizeof(cpuv));
++	(void)PE_parse_boot_argn("sweetcpupp", &cpupp, sizeof(cpupp));
++	if (!spmi_dump && !cpuv) {
++		return false;
++	}
++	if (!lavender_spmi_ensure()) {
++		printf("SWEET SPMI: arbiter unavailable\n");
++		return false;
++	}
++	if (spmi_dump) {
++		static const uint16_t ppids[] = { 0x114u, 0x117u, 0x11au, 0x11du, 0x120u, 0x123u, 0x3d8u, 0x3d9u };
++		for (unsigned k = 0; k < sizeof(ppids) / sizeof(ppids[0]); k++) {
++			uint16_t apid = keys_find_apid(ppids[k], KEYS_MAX_APIDS);
++			if (apid == KEYS_NO_APID) {
++				continue;
++			}
++			vm_offset_t ch = keys_map_chan(apid);
++			uint8_t typ = 0, sub = 0, vlo = 0, vhi = 0, en = 0;
++			(void)keys_read(ch, 0x04u, &typ);
++			(void)keys_read(ch, 0x05u, &sub);
++			(void)keys_read(ch, 0x40u, &vlo);
++			(void)keys_read(ch, 0x41u, &vhi);
++			(void)keys_read(ch, 0x46u, &en);
++			uint32_t mv = (uint32_t)vlo | ((uint32_t)vhi << 8);
++			printf("SWEET SPMI: ppid=%#05x apid=%u type=%#04x/%#04x vset=%u mV en=%#04x\n",
++			    ppids[k], apid, typ, sub, mv, en);
++		}
++	}
++	if (cpuv >= 700u && cpuv <= 868u && cpupp >= 0x114u && cpupp <= 0x123u) {
++		uint16_t apid = keys_find_apid((uint16_t)cpupp, KEYS_MAX_APIDS);
++		if (apid != KEYS_NO_APID) {
++			vm_offset_t rdch = keys_map_chan(apid);
++			vm_offset_t wrch = keys_map_wr_chan(apid);
++			uint8_t vlo = 0, vhi = 0;
++			(void)keys_read(rdch, 0x40u, &vlo);
++			(void)keys_read(rdch, 0x41u, &vhi);
++			uint32_t old_mv = (uint32_t)vlo | ((uint32_t)vhi << 8);
++			bool wok = keys_write(wrch, 0x40u, (uint8_t)(cpuv & 0xffu)) &&
++			    keys_write(wrch, 0x41u, (uint8_t)((cpuv >> 8) & 0xffu));
++			delay(1000);
++			uint8_t nlo = 0, nhi = 0;
++			(void)keys_read(rdch, 0x40u, &nlo);
++			(void)keys_read(rdch, 0x41u, &nhi);
++			uint32_t new_mv = (uint32_t)nlo | ((uint32_t)nhi << 8);
++			printf("SWEET SPMI: cpu rail %#05x (apid=%u) %u -> %u mV (req %u, ok=%d)\n",
++			    cpupp, apid, old_mv, new_mv, cpuv, wok ? 1 : 0);
++			return wok && new_mv >= cpuv - 8u;
++		}
++	}
++	return false;
++}
+ #endif /* ARM64_BOARD_CONFIG_LAVENDER */
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -76,6 +76,11 @@
+ extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++extern "C" bool lavender_wled_init(void);
++extern "C" bool lavender_wled_set_brightness(uint32_t level);
++extern "C" bool lavender_wled_set_on(bool on);
++#endif
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -203,7 +208,8 @@
+ 	IOBufferMemoryDescriptor *fDsiBuf;
+ 	uint64_t      fDsiBufPhys;
+ 	IOLock       *fBlLock;
+-	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff, kept while the display is off */
++	bool          fWledReady;     /* 0336: lavender PM660L WLED backlight active */
++	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff (or WLED 16..4095), kept while off */
+ 	uint32_t      fBlSent;        /* last level sent to the panel */
+ 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
+@@ -548,6 +554,30 @@
+ 			}
+ 		}
+ 	}
++	{
++		uint32_t blOn = 0;
++		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
++		if (blOn && lavender_wled_init()) {
++			fBlLock = IOLockAlloc();
++			fBlLevel = 1600;
++			fBlSent = ~0u;
++			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
++			fWledReady = true;
++			setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
++			AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++			if (bl != NULL && bl->init()) {
++				bl->fFB = this;
++				bl->setProperty("backlight-control", true);
++				bl->setProperty("brightness-nits", (unsigned long long)200, 32);
++				bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++				if (bl->attach(this)) {
++					bl->registerService();
++					IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
++				}
++			}
++			OSSafeReleaseNULL(bl);
++		}
++	}
+ #endif
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+@@ -600,7 +630,7 @@
+ 		 * topaz: fade in cached memory and flip whole frames to the MDP.
+ 		 * Fading the uncached boot framebuffer in place crawled down the panel.
+ 		 */
+-		if (fb->fDsi != NULL) {
++		if (fb->fDsi != NULL || fb->fWledReady) {
+ 			/* the panel is dark (DCS 0x51 0); keep the last frame */
+ 			IOLockUnlock(fb->fLock);
+ 			sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+@@ -887,16 +917,32 @@
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	IOLockLock(fBlLock);
++	bool done = lavender_wled_set_on(on);
++	IOLockUnlock(fBlLock);
++	IOLog("SWEET FB: WLED display %s: %s\n", on ? "on" : "off", done ? "done" : "FAIL");
++#else
+ 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiSend(hdr, NULL, 0);
+ 	IOLockUnlock(fBlLock);
+ 	IOLog("SWEET FB: panel display %s: %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
++#endif
+ }
+ 
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	IOLockLock(fBlLock);
++	bool done = lavender_wled_set_brightness(level);
++	IOLockUnlock(fBlLock);
++	static uint32_t logs;
++	if (logs++ < 8 || !done) {
++		IOLog("SWEET FB: WLED level %u: %s\n", level, done ? "done" : "FAIL");
++	}
++#else
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiDcsLong(cmd, sizeof(cmd));
+@@ -905,6 +951,7 @@
+ 	if (logs++ < 8 || !done) {
+ 		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
+ 	}
++#endif
+ }
+ 
+ /*
+@@ -918,15 +965,15 @@
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("iomfb", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
+-	if (n == NULL || fDsi == NULL) {
++	if (n == NULL || (fDsi == NULL && !fWledReady)) {
+ 		return kIOReturnUnsupported;
+ 	}
+ 	uint64_t v = n->unsigned64BitValue();
+ 	setProperty("IOMFBBrightnessLevel", v, 32);
+-	/* 0..SWEET_FB_MAX_NITS nits -> DBV 1..0x7ff */
+-	uint64_t level = (v * 0x7ffull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+-	if (level > 0x7ff) {
+-		level = 0x7ff;
++	uint64_t maxLvl = fWledReady ? 4095ull : 0x7ffull;
++	uint64_t level = (v * maxLvl) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
++	if (level > maxLvl) {
++		level = maxLvl;
+ 	}
+ 	if (level < 1) {
+ 		level = 1;
+@@ -1467,7 +1514,7 @@
+ 			}
+ 			uint32_t level = fFB->fBlLevel;
+ 			IOLockUnlock(fFB->fLock);
+-			if (changed && fFB->fDsi != NULL) {
++			if (changed && (fFB->fDsi != NULL || fFB->fWledReady)) {
+ 				if (off) {
+ 					fFB->setPanelOn(false);
+ 				} else {

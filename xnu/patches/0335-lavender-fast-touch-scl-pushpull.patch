@@ -1,0 +1,57 @@
+Subject: [PATCH 0335] lavender: fast touch via Novatek SCL push-pull and 4 ms IRQ-aware polling
+
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -184,6 +184,8 @@
+  */
+ static uint64_t touch_abs_per_us;
+ static uint32_t touch_half_bit_us = TOUCH_I2C_DELAY_US;
++/* 0335: push-pull SCL on Novatek NT36672 (no clock stretching) skips 35 us pull-up rise per bit */
++static int touch_scl_pushpull = 0;
+ /* 0231: microseconds spent waiting for released lines to rise (pull-up) */
+ static uint32_t touch_rise_us, touch_rise_n;
+ 
+@@ -252,6 +254,10 @@
+ {
+ 	int i;
+ 
++	if (touch_scl_pushpull) {
++		pin_out(&touch_scl, 1);
++		return 1;
++	}
+ 	pin_in(&touch_scl);
+ 	touch_rise_n++;
+ 	for (i = 0; i < TOUCH_LINE_WAIT_US; i++) {
+@@ -1165,14 +1171,17 @@
+ 	unsigned st_frames = 0, st_full = 0, st_err = 0, st_events = 0, st_quiet = 0;
+ 	unsigned contacts = 0;
+ 	unsigned top_slot = 0;          /* 0231: highest active slot (1-based), 0 = none */
+-	uint32_t idle_ms = 25;
++	uint32_t idle_ms = 4;
++	uint32_t pp = (touch_fw_addr == 0x62u) ? 1u : 0u;
+ 
+ 	(void)arg;
+ 	(void)wr;
+ 	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
+-	if (idle_ms < 2u || idle_ms > 200u) {
+-		idle_ms = 25;
+-	}
++	if (idle_ms < 1u || idle_ms > 200u) {
++		idle_ms = 4;
++	}
++	(void)PE_parse_boot_argn("sweetouchpp", &pp, sizeof(pp));
++	touch_scl_pushpull = pp ? 1 : 0;
+ 	{
+ 		uint32_t us = 0;
+ 
+@@ -1330,8 +1339,8 @@
+ 			touch_rise_us = touch_rise_n = 0;
+ 			st_start = mach_absolute_time();
+ 		}
+-		/* 2 ms between reads while touched; sweetouchidle ms (25) when idle */
+-		delay(contacts ? 2000 : (int)(idle_ms * 1000u));
++		/* 0335: 1 ms while touched or IRQ low; sweetouchidle ms (4) when idle */
++		delay((contacts || (touch_irq_ready && pin_read(&touch_irq) == 0)) ? 1000 : (int)(idle_ms * 1000u));
+ 	}
+ }
+ 

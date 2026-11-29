@@ -76,6 +76,11 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
 extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+extern "C" bool lavender_wled_init(void);
+extern "C" bool lavender_wled_set_brightness(uint32_t level);
+extern "C" bool lavender_wled_set_on(bool on);
+#endif
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -203,7 +208,8 @@ public:
 	IOBufferMemoryDescriptor *fDsiBuf;
 	uint64_t      fDsiBufPhys;
 	IOLock       *fBlLock;
-	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff, kept while the display is off */
+	bool          fWledReady;     /* 0336: lavender PM660L WLED backlight active */
+	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff (or WLED 16..4095), kept while off */
 	uint32_t      fBlSent;        /* last level sent to the panel */
 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
@@ -548,6 +554,30 @@ AppleCLCD::start(IOService *provider)
 			}
 		}
 	}
+	{
+		uint32_t blOn = 0;
+		(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
+		if (blOn && lavender_wled_init()) {
+			fBlLock = IOLockAlloc();
+			fBlLevel = 1600;
+			fBlSent = ~0u;
+			fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+			fWledReady = true;
+			setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+			AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+			if (bl != NULL && bl->init()) {
+				bl->fFB = this;
+				bl->setProperty("backlight-control", true);
+				bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+				bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+				if (bl->attach(this)) {
+					bl->registerService();
+					IOLog("SWEET FB: AppleARMBacklight published (PM660L WLED)\n");
+				}
+			}
+			OSSafeReleaseNULL(bl);
+		}
+	}
 #endif
 	uint32_t hz = 10;
 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
@@ -600,7 +630,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		 * topaz: fade in cached memory and flip whole frames to the MDP.
 		 * Fading the uncached boot framebuffer in place crawled down the panel.
 		 */
-		if (fb->fDsi != NULL) {
+		if (fb->fDsi != NULL || fb->fWledReady) {
 			/* the panel is dark (DCS 0x51 0); keep the last frame */
 			IOLockUnlock(fb->fLock);
 			sender->setTimeoutUS(SWEET_FB_VSYNC_US);
@@ -887,16 +917,32 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
 void
 AppleCLCD::setPanelOn(bool on)
 {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	IOLockLock(fBlLock);
+	bool done = lavender_wled_set_on(on);
+	IOLockUnlock(fBlLock);
+	IOLog("SWEET FB: WLED display %s: %s\n", on ? "on" : "off", done ? "done" : "FAIL");
+#else
 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
 	IOLockLock(fBlLock);
 	bool done = dsiSend(hdr, NULL, 0);
 	IOLockUnlock(fBlLock);
 	IOLog("SWEET FB: panel display %s: %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
+#endif
 }
 
 void
 AppleCLCD::setPanelLevel(uint32_t level)
 {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	IOLockLock(fBlLock);
+	bool done = lavender_wled_set_brightness(level);
+	IOLockUnlock(fBlLock);
+	static uint32_t logs;
+	if (logs++ < 8 || !done) {
+		IOLog("SWEET FB: WLED level %u: %s\n", level, done ? "done" : "FAIL");
+	}
+#else
 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
 	IOLockLock(fBlLock);
 	bool done = dsiDcsLong(cmd, sizeof(cmd));
@@ -905,6 +951,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
 	if (logs++ < 8 || !done) {
 		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
 	}
+#endif
 }
 
 /*
@@ -918,15 +965,15 @@ AppleCLCD::setProperties(OSObject *properties)
 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 	sweet_bl_log("iomfb", d);
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
-	if (n == NULL || fDsi == NULL) {
+	if (n == NULL || (fDsi == NULL && !fWledReady)) {
 		return kIOReturnUnsupported;
 	}
 	uint64_t v = n->unsigned64BitValue();
 	setProperty("IOMFBBrightnessLevel", v, 32);
-	/* 0..SWEET_FB_MAX_NITS nits -> DBV 1..0x7ff */
-	uint64_t level = (v * 0x7ffull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
-	if (level > 0x7ff) {
-		level = 0x7ff;
+	uint64_t maxLvl = fWledReady ? 4095ull : 0x7ffull;
+	uint64_t level = (v * maxLvl) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+	if (level > maxLvl) {
+		level = maxLvl;
 	}
 	if (level < 1) {
 		level = 1;
@@ -1467,7 +1514,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			uint32_t level = fFB->fBlLevel;
 			IOLockUnlock(fFB->fLock);
-			if (changed && fFB->fDsi != NULL) {
+			if (changed && (fFB->fDsi != NULL || fFB->fWledReady)) {
 				if (off) {
 					fFB->setPanelOn(false);
 				} else {
