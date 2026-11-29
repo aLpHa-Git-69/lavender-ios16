@@ -75,6 +75,7 @@ static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" void sweet_dcache_flush(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+SweetSurface *sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat);
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -149,6 +150,7 @@ public:
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+	SweetSurface *fDefaultSurface;  /* 0334: zero-copy scanout pool default surface */
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID;
@@ -459,6 +461,11 @@ AppleCLCD::start(IOService *provider)
 	}
 #elif defined(ARM64_BOARD_CONFIG_LAVENDER)
 	sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+	fDefaultSurface = sweet_surface_create_scanout(fWidth, fHeight, SWEET_FB_FORMAT_BGRA);
+	if (fDefaultSurface != NULL) {
+		IOLog("SWEET FB: default surface %u from scanout pool (bpr %u, pa %#llx)\n",
+		    fDefaultSurface->id, fDefaultSurface->bytesPerRow, fDefaultSurface->scanoutPhys);
+	}
 	{
 		uint32_t mdpMode = 0;
 		(void)PE_parse_boot_argn("sweetmdp", &mdpMode, sizeof(mdpMode));
@@ -788,7 +795,7 @@ AppleCLCD::swap(const uint8_t *rec)
 			layersChanged = true;
 		}
 	}
-	if (layersChanged) {
+	if (layersChanged && n <= sweet_fb_swap_log_budget) {
 		IOLog("SWEET FB: layer set mask 0x%x ids %u %u %u %u (swap %llu)\n",
 		    mask, ids[0], ids[1], ids[2], ids[3], n);
 		sweet_fb_swap_last_mask = mask;
@@ -1235,7 +1242,7 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || s == fSurface) {
+		if (s == NULL || (s == fSurface && fFlip[0] == NULL)) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}
@@ -1389,7 +1396,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	switch (selector) {
 	case kSweetFBGetLayerDefaultSurface:
-		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
+		out[0] = sweet_surface_port_in_task(fFB->fDefaultSurface ? fFB->fDefaultSurface : fFB->fSurface, fTask);
 		outCount = 1;
 		break;
 	case kSweetFBSwapBegin:

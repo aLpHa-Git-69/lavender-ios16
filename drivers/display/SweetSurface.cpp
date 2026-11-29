@@ -374,6 +374,54 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	return s;
 }
 
+SweetSurface *
+sweet_surface_create_scanout(uint32_t width, uint32_t height, uint32_t pixelFormat)
+{
+	uint32_t bpr = (width * 4u + 63u) & ~63u;
+	uint32_t allocSize = (uint32_t)round_page((uint64_t)bpr * height);
+	if (sweet_scanout_pool == NULL || allocSize > SWEET_SCANOUT_SLOT) {
+		return NULL;
+	}
+	int slot = sweet_scanout_alloc_slot();
+	if (slot < 0 || (uint32_t)slot >= sweet_scanout_pool_slots) {
+		if (slot >= 0) {
+			sweet_scanout_free_slot(slot);
+		}
+		return NULL;
+	}
+	SweetSurface *s = sweet_surface_alloc();
+	if (s == NULL) {
+		sweet_scanout_free_slot(slot);
+		return NULL;
+	}
+	s->width = width;
+	s->height = height;
+	s->bytesPerRow = bpr;
+	s->bytesPerElement = 4;
+	s->elementWidth = s->elementHeight = 1;
+	s->pixelFormat = pixelFormat;
+	s->allocSize = allocSize;
+	s->memory = IOSubMemoryDescriptor::withSubRange(sweet_scanout_pool,
+	    (uint64_t)slot * SWEET_SCANOUT_SLOT, allocSize, kIODirectionInOut);
+	if (s->memory == NULL) {
+		sweet_scanout_free_slot(slot);
+		s->release();
+		return NULL;
+	}
+	s->scanoutPhys = sweet_scanout_pool_phys + (uint64_t)slot * SWEET_SCANOUT_SLOT;
+	s->scanoutSlot = slot;
+	s->mapCache = kIOMapDefaultCache;
+	uintptr_t va = s->kernelAddress();
+	if (va != 0) {
+		bzero((void *)va, allocSize);
+	}
+	if (!sweet_surface_publish(s)) {
+		s->release();
+		return NULL;
+	}
+	return s;
+}
+
 mach_port_name_t
 sweet_surface_port_in_task(SweetSurface *s, task_t task)
 {
