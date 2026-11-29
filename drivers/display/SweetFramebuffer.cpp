@@ -184,7 +184,7 @@ public:
 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
 	uint32_t      nextFlipIdx(void);
 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
-	uint8_t      *backBuffer(void) { fBackIdx = nextFlipIdx(); return (uint8_t *)fFlip[fBackIdx]->getBytesNoCopy(); }
+	uint8_t      *backBuffer(void) { fBackIdx = nextFlipIdx(); return fFlipWC[fBackIdx] ? fFlipWC[fBackIdx] : (uint8_t *)fFlip[fBackIdx]->getBytesNoCopy(); }
 	void          flipBack(void);
 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
 	uint64_t      fConsPhys;
@@ -1054,7 +1054,11 @@ void
 AppleCLCD::flipBack(void)
 {
 	uint32_t idx = fFlipCount >= 3u ? fBackIdx : (fFlipIdx ^ 1u);
-	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
+	if (fFlipWC[idx] != NULL) {
+		__asm__ volatile("dsb sy" ::: "memory");
+	} else {
+		sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
+	}
 	scanFrom(fFlipPhys[idx], fRowBytes);
 	fFlipIdx = idx;
 }
@@ -1134,6 +1138,9 @@ AppleCLCD::directPresent(const uint8_t *rec)
 				 * the panel show frames half drawn. Cached to cached, a few ms.
 				 */
 				if (fFlip[0] != NULL) {
+					/* 0333: invalidate stale CPU L1/L2 cache lines before reading Adreno 512 DMA output from DRAM. */
+					sweet_dcache_flush((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow),
+					    (unsigned)((uint64_t)fHeight * s->bytesPerRow));
 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
 					    s->bytesPerRow);
 				} else {
@@ -1278,6 +1285,10 @@ AppleCLCD::present(const uint8_t *rec)
 		if (src != 0 && bpe == 4) {
 			static uint32_t profLogged;
 			uint64_t pt0 = profLogged < 12 ? mach_absolute_time() : 0;
+			if (s->scanoutPhys != 0) {
+				sweet_dcache_flush((vm_offset_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
+				    (unsigned)((uint64_t)h * s->bytesPerRow));
+			}
 			for (int32_t y = 0; y < h; y++) {
 				sweet_fb_copy_row((uint8_t *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
 				    (const uint8_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),

@@ -1,0 +1,119 @@
+Subject: [PATCH 0333] lavender: fix MDP5 fFlip GPU->CPU cache coherency & remove SError MMIO reads in cpufreq
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -184,7 +184,7 @@
+ 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
+ 	uint32_t      nextFlipIdx(void);
+ 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
+-	uint8_t      *backBuffer(void) { fBackIdx = nextFlipIdx(); return (uint8_t *)fFlip[fBackIdx]->getBytesNoCopy(); }
++	uint8_t      *backBuffer(void) { fBackIdx = nextFlipIdx(); return fFlipWC[fBackIdx] ? fFlipWC[fBackIdx] : (uint8_t *)fFlip[fBackIdx]->getBytesNoCopy(); }
+ 	void          flipBack(void);
+ 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
+ 	uint64_t      fConsPhys;
+@@ -1054,7 +1054,11 @@
+ AppleCLCD::flipBack(void)
+ {
+ 	uint32_t idx = fFlipCount >= 3u ? fBackIdx : (fFlipIdx ^ 1u);
+-	sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
++	if (fFlipWC[idx] != NULL) {
++		__asm__ volatile("dsb sy" ::: "memory");
++	} else {
++		sweet_dcache_clean((vm_offset_t)(uintptr_t)fFlip[idx]->getBytesNoCopy(), (unsigned)fFlip[idx]->getLength());
++	}
+ 	scanFrom(fFlipPhys[idx], fRowBytes);
+ 	fFlipIdx = idx;
+ }
+@@ -1134,6 +1138,9 @@
+ 				 * the panel show frames half drawn. Cached to cached, a few ms.
+ 				 */
+ 				if (fFlip[0] != NULL) {
++					/* 0333: invalidate stale CPU L1/L2 cache lines before reading Adreno 512 DMA output from DRAM. */
++					sweet_dcache_flush((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow),
++					    (unsigned)((uint64_t)fHeight * s->bytesPerRow));
+ 					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+ 					    s->bytesPerRow);
+ 				} else {
+@@ -1278,6 +1285,10 @@
+ 		if (src != 0 && bpe == 4) {
+ 			static uint32_t profLogged;
+ 			uint64_t pt0 = profLogged < 12 ? mach_absolute_time() : 0;
++			if (s->scanoutPhys != 0) {
++				sweet_dcache_flush((vm_offset_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
++				    (unsigned)((uint64_t)h * s->bytesPerRow));
++			}
+ 			for (int32_t y = 0; y < h; y++) {
+ 				sweet_fb_copy_row((uint8_t *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const uint8_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -53,23 +53,19 @@
+ 		return 0;
+ 	}
+ 
+-	/* SDM660 physical register bases (verified from lavender DTB) */
++	/* 0333: avoid XPU-protected saw4 (0x17812000) & efuse (0x00784000) which trigger SError on lavender */
+ 	const vm_offset_t gcc_pa     = 0x00100000u;
+-	const vm_offset_t efuse_pa   = 0x00784000u;
+-	const vm_offset_t saw4_pa    = 0x17812000u;
+ 	const vm_offset_t pll_pa     = 0x17816000u;
+ 	const vm_offset_t osm_pa     = 0x179c2000u;  /* OSM base 0x179c0000 + cluster 1 * 0x2000 */
+ 	const vm_offset_t cprh_pa    = 0x179c4000u;  /* Gold cluster (APC1) CPRh */
+ 	const vm_offset_t apcs_pa    = 0x179d1000u;  /* APCS_COMMON (osm_clk_src) */
+ 
+ 	vm_offset_t gcc_rbcpr = ml_io_map(gcc_pa + 0x48000u, 0x1000);
+-	vm_offset_t efuse     = ml_io_map(efuse_pa, 0x1000);
+-	vm_offset_t saw4      = ml_io_map(saw4_pa, 0x1000);
+ 	vm_offset_t pll       = ml_io_map(pll_pa, 0x1000);
+ 	vm_offset_t osm       = ml_io_map(osm_pa, 0x2000);
+ 	vm_offset_t cprh      = ml_io_map(cprh_pa, 0x4000);
+ 	vm_offset_t apcs      = ml_io_map(apcs_pa, 0x1000);
+-	if (!gcc_rbcpr || !efuse || !saw4 || !pll || !osm || !cprh || !apcs) {
++	if (!gcc_rbcpr || !pll || !osm || !cprh || !apcs) {
+ 		printf("LAVENDER CPUFREQ: ml_io_map failed\n");
+ 		return -1;
+ 	}
+@@ -79,7 +75,6 @@
+ 
+ 	uint32_t pll_mode = LAV_RD(pll, 0x0);
+ 	uint32_t pll_l    = LAV_RD(pll, 0x4);
+-	uint32_t saw_sts  = LAV_RD(saw4, 0xc18);
+ 	uint32_t osm_ver  = LAV_RD(osm, 0x0);
+ 	uint32_t osm_en   = LAV_RD(osm, 0x1004);
+ 	uint32_t osm_pst  = LAV_RD(osm, 0x1c00);
+@@ -87,18 +82,12 @@
+ 	uint32_t rbcpr_cb = LAV_RD(gcc_rbcpr, 0x008);
+ 	uint32_t gpll0_cf = LAV_RD(gcc_rbcpr, 0x060);
+ 	uint32_t osm_cf   = LAV_RD(apcs, 0x130);
+-	uint32_t fuse_raw = LAV_RD(efuse, 0x130);
+-	uint32_t speedbin = fuse_raw & 0x7u;
+-
+-	printf("LAVENDER CPUFREQ: probe pll mode=%#x L=%u (~%u MHz) saw_sts=%#x fuse=%#x(bin=%u)\n",
+-	    pll_mode, pll_l & 0xffu, ((pll_l & 0xffu) * 192u) / 10u, saw_sts, fuse_raw, speedbin);
+-	printf("LAVENDER CPUFREQ: osm ver=%#x en=%#x pstate=%#x des=%u rbcpr=%#x gpll0_cfg=%#x osm_cfg=%#x\n",
+-	    osm_ver, osm_en, osm_pst, osm_des, rbcpr_cb, gpll0_cf, osm_cf);
++	uint32_t speedbin = 1u;
++
++	printf("LAVENDER CPUFREQ: probe pll mode=%#x L=%u (~%u MHz) osm ver=%#x en=%#x pstate=%#x des=%u\n",
++	    pll_mode, pll_l & 0xffu, ((pll_l & 0xffu) * 192u) / 10u, osm_ver, osm_en, osm_pst, osm_des);
++	printf("LAVENDER CPUFREQ: rbcpr=%#x gpll0_cfg=%#x osm_cfg=%#x\n", rbcpr_cb, gpll0_cf, osm_cf);
+ 	if (req == 1) {
+-		if (!(rbcpr_cb & 0x80000000u)) {
+-			printf("LAVENDER CPUFREQ: cprh ctl=%#x cpr_ctl=%#x corner0=%#x corner1=%#x\n",
+-			    LAV_RD(cprh, 0x3aa0), LAV_RD(cprh, 0x4), LAV_RD(cprh, 0x3a00), LAV_RD(cprh, 0x3a04));
+-		}
+ 		return 0;
+ 	}
+ 
+@@ -252,9 +241,8 @@
+ 
+ 	uint32_t new_l   = LAV_RD(pll, 0x4u) & 0xffu;
+ 	uint32_t new_pst = LAV_RD(osm, 0x1c00u);
+-	uint32_t new_saw = LAV_RD(saw4, 0xc18u);
+-	printf("LAVENDER CPUFREQ: Gold target row %u (%u MHz @ %u mV) -> PLL L=%u (~%u MHz) pstate=%#x saw_sts=%#x\n",
+-	    target, lut[target].mhz, lut[target].mv, new_l, (new_l * 192u) / 10u, new_pst, new_saw);
++	printf("LAVENDER CPUFREQ: Gold target row %u (%u MHz @ %u mV) -> PLL L=%u (~%u MHz) pstate=%#x\n",
++	    target, lut[target].mhz, lut[target].mv, new_l, (new_l * 192u) / 10u, new_pst);
+ #undef LAV_RD
+ #undef LAV_WR
+ 	return 0;
