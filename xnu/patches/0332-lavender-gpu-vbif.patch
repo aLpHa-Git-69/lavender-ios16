@@ -1,0 +1,36 @@
+Subject: [PATCH 0332] lavender gpu: lavvbif=1 programs A512 VBIF QoS arbitration and write gating
+
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -1090,6 +1090,15 @@
+ 	wr(gpu, A5_CP_ROQ_THRESH_2, 0x80000060);
+ 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
+ 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
++	{
++		/* 0332 (upstream 0360): A512 VBIF round-robin QoS arbitration + write request gating (a540_vbif) */
++		uint32_t vbif = 0;
++		if (PE_parse_boot_argn("lavvbif", &vbif, sizeof(vbif)) && vbif != 0) {
++			wr(gpu, 0x3049u * 4, 3);
++			wr(gpu, 0x302au * 4, 9);
++			printf("LAVGPU: VBIF qos arb %08x gate-off %08x\n", rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
++		}
++	}
+ 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
+ 	wr(gpu, A5_CP_RB_CNTL, 13u | (2u << 8) | RB_NO_UPDATE);
+ 	printf("LAVGPU: RB_CNTL %08x CP_ADDR_MODE %08x\n", rd(gpu, A5_CP_RB_CNTL),
+@@ -1200,6 +1209,15 @@
+ 	wr(gpu, A5_CP_ROQ_THRESH_2, 0x80000060);
+ 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
+ 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
++	{
++		/* 0332 (upstream 0360): A512 VBIF round-robin QoS arbitration + write request gating (a540_vbif) */
++		uint32_t vbif = 0;
++		if (PE_parse_boot_argn("lavvbif", &vbif, sizeof(vbif)) && vbif != 0) {
++			wr(gpu, 0x3049u * 4, 3);
++			wr(gpu, 0x302au * 4, 9);
++			printf("LAVGPU: VBIF qos arb %08x gate-off %08x\n", rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
++		}
++	}
+ 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
+ 	wr(gpu, A5_CP_PFP_ME_CNTL, 0);
+ 	lav_wait(50);

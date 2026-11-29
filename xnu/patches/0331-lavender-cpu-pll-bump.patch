@@ -1,0 +1,90 @@
+Subject: [PATCH 0331] lavender: raise Gold cluster PLL to 1113.6 MHz (sweetcpul=0x3a)
+
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4522,6 +4522,77 @@
+ 			(void)speedup_hs400();
+ 		}
+ 	}
++}
++
++/*
++ * 0331 (upstream 0352): raise the Gold (perf) cluster clock (boot-arg sweetcpul=L, PLL ref 19.2 MHz).
++ * ABL leaves Gold on GPLL0 (600 MHz, source 4) with PLL L = 0x20 (614.4 MHz).
++ * Switching to PLL (source 3) at L <= 0x3a (1113.6 MHz) needs no voltage change (0.700 V).
++ */
++static int
++sweet_cpul_rcg_update(volatile uint32_t *cmd)
++{
++	*cmd |= 1u;
++	for (int i = 0; i < 1000; i++) {
++		if (!(*cmd & 1u)) {
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static void
++sweet_cpul(void)
++{
++	uint32_t l = 0, oldl, mode, cfg;
++	vm_offset_t pll, rcg;
++	volatile uint32_t *p, *cmd, *cf;
++
++	if (!PE_parse_boot_argn("sweetcpul", &l, sizeof(l)) || l == 0) {
++		return;
++	}
++	if (l > 0x3a) {
++		l = 0x3a;
++	}
++	pll = ml_io_map(0x17816000ull, 0x1000);
++	rcg = ml_io_map(0x17811000ull, 0x1000);
++	if (!pll || !rcg) {
++		printf("SWEET CPUL: no mapping\n");
++		return;
++	}
++	p = (volatile uint32_t *)pll;
++	cmd = (volatile uint32_t *)(rcg + 0x50);
++	cf = (volatile uint32_t *)(rcg + 0x54);
++	oldl = p[1];
++	mode = p[0];
++	cfg = *cf;
++	printf("SWEET CPUL: mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x -> L 0x%x\n", mode, oldl, cfg, *cmd, l);
++	if (l <= oldl || (mode & 7) != 7) {
++		printf("SWEET CPUL: nothing to do\n");
++		return;
++	}
++	*cf = cfg & ~(7u << 8);
++	if (sweet_cpul_rcg_update(cmd)) {
++		*cf = cfg;
++		(void)sweet_cpul_rcg_update(cmd);
++		printf("SWEET CPUL: RCG update to XO timed out\n");
++		return;
++	}
++	p[0] = 0;
++	p[1] = l;
++	(void)p[1];
++	p[0] = 2;
++	delay(10);
++	p[0] = 6;
++	delay(75);
++	p[0] = 7;
++	delay(100);
++	/* source 3 is Gold PLL (1113.6 MHz at L=0x3a); ABL leaves source 4 (600 MHz GPLL0). */
++	*cf = (cfg & ~(7u << 8)) | (3u << 8);
++	(void)sweet_cpul_rcg_update(cmd);
++	printf("SWEET CPUL: done, mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x\n",
++	    p[0], p[1], *cf, *cmd);
+ }
+ 
+ /*
+@@ -5563,6 +5634,7 @@
+ 	}
+ 	if (!error) {
+ 		sdhci_speedup();        /* 0349: optional, never fails the probe */
++		sweet_cpul();           /* 0331: boot-arg sweetcpul=L (0x3a = 1113.6 MHz) */
+ 	}
+ 	if (!error) {
+ 		stage = "GPT partition";
