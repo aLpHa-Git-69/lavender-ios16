@@ -4,7 +4,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 
 ![iOS 16 home screen on the Redmi Note 7](docs/images/home-screen.png)
 
-> **Status: boots to the iOS 16.7.16 lock screen and home screen in ~2–3 minutes.** This is an experimental bring-up, not a daily driver. The home screen renders icons, the dock and badges, Settings opens and the first-run Siri screen appears; touch (taps and swipes), physical buttons, USB networking (CDC-NCM: ping, SSH and a live kernel log from Windows) and fast eMMC reads (ADMA2) work on the device. The GPU, Wi-Fi, Bluetooth, audio, camera and a real battery gauge do not: rendering is done in software on the CPU. No Apple binaries are distributed in this repository.
+> **Status: boots to iOS 16.7.16 with live Adreno 512 Metal GPU acceleration (`LavenderMetal`), all 32 stock iOS apps, triple-buffered MDP5 hardware page-flip, touch, buttons, and USB networking.** This is an experimental research port, not a daily driver. Wi-Fi, Bluetooth, audio, camera, brightness control, and a real battery gauge are still missing. No Apple binaries or Qualcomm firmware blobs are distributed in this repository.
 
 The port is built on top of [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) (branch `lavender`), itself derived from [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet). This repository documents the lavender-specific bring-up, the patches that made eMMC writes reliable, and the current state of the device.
 
@@ -24,12 +24,14 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 | Area | Status | Evidence / notes |
 | --- | --- | --- |
 | XNU boot | **Works** | `xnu-8796`, `kernel.development.lavender`, Mach-O arm64 |
-| CPU bring-up | **Works** | 4× Cortex-A73 Gold, 16 KiB pages; Silver A53 cores parked (they do not support 16 KiB) |
+| CPU bring-up & scaling | **Works** | 4× Cortex-A73 Gold, 16 KiB pages (Silver A53 cores parked: silicon lacks 16 KiB page support). Patch `0331` (`sweetcpul=0x3a`) switches Gold from ABL's 600 MHz GPLL0 to 1113.6 MHz PLL; patch `0329` (`sweetcpufreq=1747..2208`) adds SDM660 `OSM` + `CPRh` open-loop scaling up to 2.21 GHz |
 | GICv3 / timers | **Works** | GIC 0x17a00000/0x17b00000, virtual/physical timers |
-| eMMC (SDCC v5) | **Works** | Enumeration, HFSX root, journal replay, reads and writes; log ring flushes |
-| HFSX root in `userdata` | **Works** | `rd=emmcroot0`, read-write; no Android dual boot |
-| Framebuffer / AppleCLCD | **Works** | 1080×2340, stride 4320, software composition via IOSurface |
+| eMMC (SDCC v5) | **Works** | Enumeration, HFSX root, journal replay, ADMA2 reads (`0233`), and HS200 `192 MHz` / HS400 (`0330`, `sweetemmc_mode=3..4`) with auto-verify & rollback |
+| HFSX root in `userdata` | **Works** | `rd=emmcroot0`, read-write; all 32 stock iOS 16.7.16 apps promoted to `/Applications` |
+| Framebuffer / AppleCLCD | **Works** | 1080×2340, SDM660 MDSS MDP5 hardware page-flip (`0326`–`0328`, `sweetmdp=2`) with triple-buffered Write-Combine `fFlip[3]` and `CTL_FLUSH` live tracking (zero tearing, zero flicker) |
+| Adreno 512 GPU & Metal | **Works** | Patches `0319`–`0328`, `0332` + [`lavender-metal`](https://github.com/aLpHa-Git-69/lavender-metal) (`v16`): `backboardd` renders live blur, crisp `A8` text, and UI on Adreno 512 via zero-copy `IOSurface` scanout pool (`5 × 12 MB`), 64 KB ring / 8192-dword submits, PM4 batching + state dedup, VBIF QoS (`lavvbif=1`), and `266/370/465/588 MHz` GPU clocks |
 | `launchd` / daemons | **Works** | `launchd`, `backboardd`, `SpringBoard`, `securityd`, `keybagd`, `usermanagerd`, etc. |
+| Sandbox / AppEx | **Works** | Patches `0902`–`0903`: allows `tccd` extension issue/consume (ops 5/6) and returns `/var/tmp` container path (op 4) for `PlugInKit`, `PosterBoard` wallpapers, `Photos`, and Widgets |
 | iOS GUI | **Works** | Apple logo, progress bar and the iOS 16 lock screen |
 | Home screen | **Works** | SpringBoard grid with app icons, the dock, a notification badge and the App Library pill (`docs/images/home-screen.png`); the two widget slots stay on `Esperando…` (see the widgets row below) |
 | Settings | **Works** | The whole Settings list renders and scrolls (`docs/images/settings.jpg`) |
@@ -49,12 +51,12 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| GPU acceleration | **Missing** | Adreno 512 has no driver and there is no Metal device (`MTLCreateSystemDefaultDevice()` returns nil). An empty `IOAcceleratorES` keeps QuartzCore from waiting; everything is drawn by CoreAnimation's software renderer (`CA::OGL::SW`), see Performance |
+| GPU features (depth/GMEM) | **Partial** | Live Metal 3D compositing, blur, text, texture views, and Wide-Color formats work (`LavenderMetal v16`); hardware depth/stencil, mipmaps, and GMEM tile-based rendering are still to do |
 | Camera | **Missing** | Camera button and camera stack are not implemented |
 | Wi-Fi | **Missing** | No Wi-Fi driver or firmware for the WCN3990 radio; the network is USB only |
 | Bluetooth | **Missing** | No Bluetooth transport; `bluetoothd` respawns in a loop without hardware |
 | Audio | **Missing** | The phone uses the PM660L analog codec, the LPASS digital codec/SoundWire and the ADSP (not the WCD9335; the DTBO disables `slim_aud`). Patch `0500` is a read-only platform probe (`lavaud=1`): the ladder to sound is in [docs/AUDIO.md](docs/AUDIO.md). |
-| Wallpapers (most) | **Partial** | Only simple wallpapers (Color) render a preview; ones that need Metal such as Astronomy are very slow or fail. See Wallpapers |
+| Wallpapers (3D / Astronomy) | **In progress** | Rootfs extension points, Metal `newTextureViewWithPixelFormat:` / Wide-Color formats, and sandbox ops 4/5/6 (`0902`–`0903`) are wired; complex 3D/depth wallpapers (Astronomy) still need hardware depth/stencil |
 | Battery / charging UI | **Partial** | Static battery fallback (`100%`, 4200 mV); no gauge driver |
 | Home screen widgets | **Missing** | Both slots keep the `Esperando…` placeholder: the WidgetKit extension never hands over a first timeline. Not investigated yet; it sits in the same extension-hosting area as the wallpaper providers |
 | Screen colours | **To verify** | The date, clock and status bar render red/orange on the lock screen and home screen: wallpaper tint or a framebuffer colour-format issue, not checked yet |
@@ -64,37 +66,31 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 
 ## Performance
 
-Everything on screen is drawn by the CPU: QuartzCore falls back to its software OpenGL renderer (`CA::OGL::SW`) because there is no GPU. Measured on the device (4× Cortex-A73, panel 1080×2340):
+### Baseline (CPU software renderer)
 
-| Metric | Value | How |
+Before the Adreno 512 Metal driver was brought up, QuartzCore fell back to its software OpenGL renderer (`CA::OGL::SW`) at 600 MHz CPU / 18.75 MHz eMMC:
+
+| Metric | Software baseline | GPU / scaling path (`0325`–`0332` + `LavenderMetal v16`) |
 | --- | --- | --- |
-| Frames presented | median **~13 fps** over a boot, peaks of **30–34 fps** while animating | `SWEET FB: swap` lines in the live log, counted per second (patch `0215`) |
-| Panel refresh | **30 Hz** | `sweetfb_hz=30`; the framebuffer copies at most one frame every other 60 Hz vsync |
-| `backboardd` CPU | **~150–170 %** (of 400 %) on the idle lock screen | `ps` cumulative CPU time over 60 s windows; sampled with `spindump` |
-| Where the time goes | `CA::OGL::SW::scan_convert`, `image_sampler`, `tex_color_matrix_4x4_bias`, `tex_multiply_color`, `fill_round_rect` | `spindump` of `backboardd`, symbolised against the 20H392 dyld shared cache |
-| eMMC read | **~16 MB/s** (was ~465 KB/s) | ADMA2 read path, `0233` |
-| Touch | **~25 frames/s** read from the controller, 0 I2C errors | `WHYRED TOUCH: 10s frames` log line |
-| Boot to lock screen | **~2–3 min** (was ~23 min) | live log timestamps |
-
-What was tried to lower the compositor load, and what it did:
-
-- Notifying the vsync to CoreAnimation at the panel rate instead of a fixed 60 Hz (`0235`): the idle lock-screen CPU stayed at ~150–170 %; not a measurable gain at idle, it only caps animations at 30 fps.
-- *Reduce Transparency* and *Reduce Motion* in Settings: no change in idle CPU (still ~149 %).
-- Freezing PosterBoard (the wallpaper process): no change, so the wallpaper is not what keeps the compositor busy. The idle lock screen still presents 7–16 frames per second; the process that drives them is not identified yet.
-
-A real fix needs a GPU path (a kernel driver for the Adreno 512 plus a Metal-compatible layer, which does not exist for iOS) or a much cheaper software compositing path. Neither is started.
+| Rendering | `CA::OGL::SW` on CPU (~150–170 % CPU idle, ~13 fps median) | Live **Adreno 512 Metal** (`LavenderMetal v16`), zero-copy `5 × 12 MB` `IOSurface` scanout pool, 64 KB ring / 8192-dword PM4 batches, state dedup, VBIF QoS (`lavvbif=1`) |
+| Display scanout | `sweetfb_hz=30` CPU copy | `sweetfb_hz=60` + **SDM660 MDP5 hardware page-flip** (`sweetmdp=2`), triple-buffered Write-Combine `fFlip[3]` + `CTL_FLUSH` live tracking (zero tearing, zero flicker) |
+| CPU clock (4× A73 Gold) | 600 MHz (`GPLL0` from ABL) | `1113.6 MHz` safe PLL (`sweetcpul=0x3a`, `0331`) or SDM660 **`OSM` + `CPRh`** open-loop scaling up to `1747` / `2208 MHz` (`sweetcpufreq=`, `0329`) |
+| GPU clock (Adreno 512) | Idle / off | `266 MHz` default; `370` / `465` / `588 MHz` selectable via `lavgpuclk=` |
+| eMMC read | ~16 MB/s (ADMA2 @ 18.75 MHz) | **HS200 `192 MHz`** / **HS400** (`sweetemmc_mode=3..4`, `0330`) with auto-verify & rollback |
+| Touch | ~25 frames/s, 0 I2C errors | ~25 frames/s, 0 I2C errors |
 
 ## Wallpapers
 
-Opening *Settings → Wallpaper → Add New Wallpaper* used to show a blank gallery and abort PosterBoard. Findings:
+Opening *Settings → Wallpaper → Add New Wallpaper* used to show a blank gallery and abort PosterBoard. Findings and fixes:
 
 - `lsd` could not load `/System/Library/xpc/extensions.plist` (AMFI is missing), so PlugInKit saw no extensions. The precompiled catalog was set aside so iOS scans natively, the LaunchServices databases were rebuilt once, and an extension-point definition for `com.apple.posterkit.provider` was added. `GradientPosterExtension` and `CollectionsPoster` now register and start.
-- PosterBoard then aborted in `-[PBFHomeScreenPreviewImageBuilder _imageForView:]`: it renders the preview with Metal (`MTLCreateSystemDefaultDevice()` → `newCommandQueue`) and put a nil queue into an `NSDictionary`. A small replacement for that method (`tools/posterboard-preview.m`) avoids the crash.
-- Result: the gallery opens and **Color shows a preview**. Applying it to the home and lock screens is still to be verified.
-- **Astronomy** and other wallpapers that link Metal still fail: `AegirPoster` and `CollectionsPoster` are terminated with `extension check-in timeout` and the system gets very slow. This needs a Metal device, so it is the same limit as the GPU.
+- Patches `0902`–`0903` allow `tccd` sandbox extension issue/consume (ops 5/6) and return `/var/tmp` for container path queries (op 4), unblocking `PlugInKit`, `PosterBoard`, `Photos` (`assetsd`), and Widgets.
+- `LavenderMetal v14`–`v16` adds `newTextureViewWithPixelFormat:`, Wide-Color formats (`RGB10A2`, `RG16F`, etc.), and live Metal rendering. Complex 3D wallpapers (Astronomy) still need hardware depth/stencil support in `LavenderMetal`.
 
 ## Milestones
 
+- **2026-11-29 — SDM660 OSM+CPRh CPU scaling, eMMC HS200/HS400, triple-buffered WC MDP5, and Wallpaper sandbox fixes (`0326`–`0332`, `0902`–`0903`).** Added triple-buffered Write-Combine SDM660 MDP5 hardware page-flip with `CTL_FLUSH` live tracking (zero tearing, zero flicker), 64 KB GPU ring / 8192-dword submits, low-latency fence polling, A512 VBIF QoS (`lavvbif=1`), SDM660 Gold `OSM` + `CPRh` open-loop CPU scaling (`sweetcpufreq=1747..2208`) + safe `1113.6 MHz` PLL bump (`sweetcpul=0x3a`), eMMC HS200/HS400 (`sweetemmc_mode=3..4`), and sandbox ops 4/5/6 for `PosterBoard` / `Photos` / Widgets.
+- **2026-11-28 — Adreno 512 Metal GPU compositing (`0325` + `LavenderMetal v11`–`v16`) & full 32-app rootfs.** Fixed invisible `A8` text (`TFMT5_8_UNORM`) and inline `constexpr` samplers, added zero-copy `5 × 12 MB` `IOSurface` scanout pool, `kLavSurfaceInfo`/`kLavSurfaceSync` real cache maintenance, PM4 state deduplication, `newTextureViewWithPixelFormat:`, Wide-Color `RGB10A2`/`RG16F`, 4-core NEON clears/copies, and promoted all 32 stock iOS apps to `/Applications`.
 - **2026-11-21 — Home screen, Settings and Siri setup on screen.** A device screenshot shows SpringBoard's home screen with app icons, the dock, a notification badge and the App Library pill; the two widget slots wait on `Esperando…`. Settings opens with its full list and the first-run Siri screen appears. The boot console shows Skylight's software blit self-tests passing before the lock screen. Evidence: `docs/images/home-screen.png`, `settings.jpg`, `siri-setup.jpg`, `boot-self-tests.jpg`.
 - **2026-11-19 — Phase 0 safety net.** Verified stock fastboot ROM, TWRP, 15 partition backups + GPT, and a complete restore path.
 - **2026-11-19 — First XNU boot.** Kernel built for `LAVENDER` in GitHub Actions; the first boot reached `launchd` but died with `CS_KILLED`.
@@ -124,7 +120,7 @@ Opening *Settings → Wallpaper → Add New Wallpaper* used to show a blank gall
 | Display | 1080×2340, stride 4320, framebuffer `0x9d400000` |
 | Touch | Novatek NT36672 (QUP1 I2C, `0x62`); Synaptics is the alternative panel |
 | PMIC | PM660 / PM660L |
-| GPU | Adreno 512 (no iOS driver) |
+| GPU | Adreno 512 (`LavenderGPU` XNU driver + `LavenderMetal.bundle`) |
 | Bootloader | Unlocked Xiaomi ABL; `fastboot boot` is stubbed on this unit |
 
 See [`docs/HARDWARE.md`](docs/HARDWARE.md) for the full audit and constraints.
