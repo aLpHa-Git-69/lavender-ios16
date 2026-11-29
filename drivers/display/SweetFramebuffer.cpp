@@ -491,8 +491,28 @@ AppleCLCD::start(IOService *provider)
 					if (mdpMode >= 2) {
 						fVig0 = p;
 						fCtl0 = ctl;
-						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x)\n",
-						    pipes[i].name, fFlushBits);
+						if (mdpMode == 2) {
+							vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+							for (int k = 0; k < 2; k++) {
+								fFlip[k] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+								    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
+								fFlipPhys[k] = fFlip[k] ? fFlip[k]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+								if (fFlipPhys[k] == 0 || fFlipPhys[k] + fsz > 0x100000000ull) {
+									OSSafeReleaseNULL(fFlip[k]);
+									fFlipPhys[k] = 0;
+								}
+							}
+							if (fFlip[0] == NULL || fFlip[1] == NULL) {
+								OSSafeReleaseNULL(fFlip[0]);
+								OSSafeReleaseNULL(fFlip[1]);
+								fFlipPhys[0] = fFlipPhys[1] = 0;
+							} else {
+								IOLog("SWEET FB: SDM660 MDP5 double-buffered fFlip at %#llx / %#llx\n",
+								    fFlipPhys[0], fFlipPhys[1]);
+							}
+						}
+						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x, mode %u)\n",
+						    pipes[i].name, fFlushBits, mdpMode);
 					} else {
 						IOLog("SWEET FB: SDM660 MDP5 matched %s (probe only; sweetmdp=2 enables flips)\n",
 						    pipes[i].name);

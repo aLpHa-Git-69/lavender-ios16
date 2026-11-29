@@ -1,0 +1,49 @@
+Subject: [PATCH] lavender: double-buffered MDP5 flip (fFlip) to prevent flicker, plus 588 MHz PLL0 option
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -491,8 +491,28 @@
+ 					if (mdpMode >= 2) {
+ 						fVig0 = p;
+ 						fCtl0 = ctl;
+-						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x)\n",
+-						    pipes[i].name, fFlushBits);
++						if (mdpMode == 2) {
++							vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++							for (int k = 0; k < 2; k++) {
++								fFlip[k] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++								    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
++								fFlipPhys[k] = fFlip[k] ? fFlip[k]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++								if (fFlipPhys[k] == 0 || fFlipPhys[k] + fsz > 0x100000000ull) {
++									OSSafeReleaseNULL(fFlip[k]);
++									fFlipPhys[k] = 0;
++								}
++							}
++							if (fFlip[0] == NULL || fFlip[1] == NULL) {
++								OSSafeReleaseNULL(fFlip[0]);
++								OSSafeReleaseNULL(fFlip[1]);
++								fFlipPhys[0] = fFlipPhys[1] = 0;
++							} else {
++								IOLog("SWEET FB: SDM660 MDP5 double-buffered fFlip at %#llx / %#llx\n",
++								    fFlipPhys[0], fFlipPhys[1]);
++							}
++						}
++						IOLog("SWEET FB: SDM660 MDP5 direct scanout ACTIVE on %s (flush %#x, mode %u)\n",
++						    pipes[i].name, fFlushBits, mdpMode);
+ 					} else {
+ 						IOLog("SWEET FB: SDM660 MDP5 matched %s (probe only; sweetmdp=2 enables flips)\n",
+ 						    pipes[i].name);
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -333,8 +333,10 @@
+ 		base = CC_GPU_PLL0_MODE; l = 0x26; alpha = 0xaaaaaaabu; alpha_u = 0x8a; user = 0x01200001u; cfg = 0x103;
+ 	} else if (mhz == 465) {
+ 		base = CC_GPU_PLL0_MODE; l = 0x30; alpha = 0x00000000u; alpha_u = 0x70; user = 0x01200001u; cfg = 0x103;
++	} else if (mhz == 588) {
++		base = CC_GPU_PLL0_MODE; l = 0x3d; alpha = 0x00000000u; alpha_u = 0x40; user = 0x01200001u; cfg = 0x103;
+ 	} else {
+-		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370 or 465\n", mhz);
++		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370, 465 or 588\n", mhz);
+ 		return;
+ 	}
+ 	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),

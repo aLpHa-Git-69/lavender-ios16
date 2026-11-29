@@ -333,8 +333,10 @@ lav_gpu_clock(void)
 		base = CC_GPU_PLL0_MODE; l = 0x26; alpha = 0xaaaaaaabu; alpha_u = 0x8a; user = 0x01200001u; cfg = 0x103;
 	} else if (mhz == 465) {
 		base = CC_GPU_PLL0_MODE; l = 0x30; alpha = 0x00000000u; alpha_u = 0x70; user = 0x01200001u; cfg = 0x103;
+	} else if (mhz == 588) {
+		base = CC_GPU_PLL0_MODE; l = 0x3d; alpha = 0x00000000u; alpha_u = 0x40; user = 0x01200001u; cfg = 0x103;
 	} else {
-		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370 or 465\n", mhz);
+		printf("LAVGPU: lavgpuclk=%u is not 160, 266, 370, 465 or 588\n", mhz);
 		return;
 	}
 	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),
