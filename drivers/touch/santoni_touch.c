@@ -1171,15 +1171,18 @@ santoni_touch_thread(void *arg, wait_result_t wr)
 	unsigned st_frames = 0, st_full = 0, st_err = 0, st_events = 0, st_quiet = 0;
 	unsigned contacts = 0;
 	unsigned top_slot = 0;          /* 0231: highest active slot (1-based), 0 = none */
-	uint32_t idle_ms = 4;
-	uint32_t pp = (touch_fw_addr == 0x62u) ? 1u : 0u;
+	uint32_t idle_ms = 25;
+	uint32_t irq_gate = 1;
+	uint32_t pp = (touch_fw_addr == 0x01u || touch_fw_addr == 0x62u) ? 1u : 0u;
+	uint64_t last_idle_read = 0;
 
 	(void)arg;
 	(void)wr;
 	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
 	if (idle_ms < 1u || idle_ms > 200u) {
-		idle_ms = 4;
+		idle_ms = 25;
 	}
+	(void)PE_parse_boot_argn("sweetouchirq", &irq_gate, sizeof(irq_gate));
 	(void)PE_parse_boot_argn("sweetouchpp", &pp, sizeof(pp));
 	touch_scl_pushpull = pp ? 1 : 0;
 	{
@@ -1229,18 +1232,31 @@ santoni_touch_thread(void *arg, wait_result_t wr)
 		printf("WHYRED TOUCH: poll xdata select failed\n");
 	}
 	irq_level = touch_irq_ready ? pin_read(&touch_irq) : 1;
-	printf("WHYRED TOUCH: poll irq %d\n", irq_level);
+	printf("WHYRED TOUCH: poll irq %d (pp=%d irq_gate=%u idle=%u ms)\n",
+	    irq_level, touch_scl_pushpull, irq_gate, idle_ms);
 	for (;;) {
 		uint32_t mask = 0;
 		int err;
+		int cur_irq = 1;
 
 		if (touch_irq_ready) {
-			int level = pin_read(&touch_irq);
+			cur_irq = pin_read(&touch_irq);
 
-			if (level != irq_level) {
+			if (cur_irq != irq_level) {
 				printf("WHYRED TOUCH: thread irq %d -> %d\n",
-				    irq_level, level);
-				irq_level = level;
+				    irq_level, cur_irq);
+				irq_level = cur_irq;
+			}
+			if (irq_gate && contacts == 0 && cur_irq != 0) {
+				uint64_t now = mach_absolute_time();
+				if (last_idle_read != 0 &&
+				    (now - last_idle_read) < touch_abs_per_us * 500000ull) {
+					delay(2000);
+					continue;
+				}
+				last_idle_read = now;
+			} else {
+				last_idle_read = 0;
 			}
 		}
 		/*
@@ -1339,8 +1355,9 @@ santoni_touch_thread(void *arg, wait_result_t wr)
 			touch_rise_us = touch_rise_n = 0;
 			st_start = mach_absolute_time();
 		}
-		/* 0335: 1 ms while touched or IRQ low; sweetouchidle ms (4) when idle */
-		delay((contacts || (touch_irq_ready && pin_read(&touch_irq) == 0)) ? 1000 : (int)(idle_ms * 1000u));
+		/* 0338: 1 ms while touched or IRQ low; 2 ms IRQ-check or idle_ms when idle */
+		delay((contacts || (touch_irq_ready && pin_read(&touch_irq) == 0)) ? 1000 :
+		    (irq_gate && touch_irq_ready) ? 2000 : (int)(idle_ms * 1000u));
 	}
 }
 
