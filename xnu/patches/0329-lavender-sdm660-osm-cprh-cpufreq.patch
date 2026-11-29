@@ -1,0 +1,244 @@
+Subject: [PATCH] lavender: SDM660 Gold cluster OSM + CPRh open-loop CPU frequency/voltage scaling
+
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -26,13 +26,238 @@
+ int
+ sweet_cpufreq_max(void)
+ {
+-#if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(ARM64_BOARD_CONFIG_LAVENDER)
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	/*
+ 	 * MSM8937: there is no cpufreq-hw block, so 0xf523000 is never
+ 	 * mapped or written. sweetcpufreq has no meaning on this board.
+ 	 */
+ 	printf("SWEET CPUFREQ: no cpufreq-hw on this board; skipped\n");
+ 	return -1;
++#elif defined(ARM64_BOARD_CONFIG_LAVENDER)
++	/*
++	 * SDM660 (lavender): Gold cluster (Kryo 260 Gold, APC1) OSM + CPRh
++	 * open-loop frequency/voltage scaling. Boot-arg gated (sweetcpufreq=0
++	 * off by default):
++	 *   sweetcpufreq=1        : read-only diagnostic probe (PLL/OSM/CPRh/SAW4)
++	 *   sweetcpufreq=2|1401   : 1401.6 MHz @ 788 mV (below 872 mV APM threshold)
++	 *   sweetcpufreq=3|1747   : 1747.2 MHz @ 868 mV (Android boot rate, < APM)
++	 *   sweetcpufreq=4|1958   : 1958.4 MHz @ 988 mV (crosses APM -> APC)
++	 *   sweetcpufreq=5|2150   : 2150.4 MHz @ 988 mV
++	 *   sweetcpufreq=6|2208   : 2208.0 MHz @ 1068 mV (max Gold clock)
++	 */
++	extern void delay(int usec);
++	uint32_t req = 0;
++	(void)PE_parse_boot_argn("sweetcpufreq", &req, sizeof(req));
++	if (req == 0) {
++		printf("LAVENDER CPUFREQ: off (sweetcpufreq=0)\n");
++		return 0;
++	}
++
++	/* SDM660 physical register bases (verified from lavender DTB) */
++	const vm_offset_t gcc_pa     = 0x00100000u;
++	const vm_offset_t efuse_pa   = 0x00784000u;
++	const vm_offset_t saw4_pa    = 0x17812000u;
++	const vm_offset_t pll_pa     = 0x17816000u;
++	const vm_offset_t osm_pa     = 0x179c2000u;  /* OSM base 0x179c0000 + cluster 1 * 0x2000 */
++	const vm_offset_t cprh_pa    = 0x179c4000u;  /* Gold cluster (APC1) CPRh */
++	const vm_offset_t apcs_pa    = 0x179d1000u;  /* APCS_COMMON (osm_clk_src) */
++
++	vm_offset_t gcc_rbcpr = ml_io_map(gcc_pa + 0x48000u, 0x1000);
++	vm_offset_t efuse     = ml_io_map(efuse_pa, 0x1000);
++	vm_offset_t saw4      = ml_io_map(saw4_pa, 0x1000);
++	vm_offset_t pll       = ml_io_map(pll_pa, 0x1000);
++	vm_offset_t osm       = ml_io_map(osm_pa, 0x2000);
++	vm_offset_t cprh      = ml_io_map(cprh_pa, 0x4000);
++	vm_offset_t apcs      = ml_io_map(apcs_pa, 0x1000);
++	if (!gcc_rbcpr || !efuse || !saw4 || !pll || !osm || !cprh || !apcs) {
++		printf("LAVENDER CPUFREQ: ml_io_map failed\n");
++		return -1;
++	}
++
++#define LAV_RD(b, o)      (*(volatile uint32_t *)((b) + (o)))
++#define LAV_WR(b, o, v)   do { *(volatile uint32_t *)((b) + (o)) = (uint32_t)(v); __asm__ volatile("dsb sy" ::: "memory"); } while (0)
++
++	uint32_t pll_mode = LAV_RD(pll, 0x0);
++	uint32_t pll_l    = LAV_RD(pll, 0x4);
++	uint32_t saw_sts  = LAV_RD(saw4, 0xc18);
++	uint32_t osm_ver  = LAV_RD(osm, 0x0);
++	uint32_t osm_en   = LAV_RD(osm, 0x1004);
++	uint32_t osm_pst  = LAV_RD(osm, 0x1c00);
++	uint32_t osm_des  = LAV_RD(osm, 0x1f10);
++	uint32_t rbcpr_cb = LAV_RD(gcc_rbcpr, 0x008);
++	uint32_t gpll0_cf = LAV_RD(gcc_rbcpr, 0x060);
++	uint32_t osm_cf   = LAV_RD(apcs, 0x130);
++	uint32_t fuse_raw = LAV_RD(efuse, 0x130);
++	uint32_t speedbin = fuse_raw & 0x7u;
++
++	printf("LAVENDER CPUFREQ: probe pll mode=%#x L=%u (~%u MHz) saw_sts=%#x fuse=%#x(bin=%u)\n",
++	    pll_mode, pll_l & 0xffu, ((pll_l & 0xffu) * 192u) / 10u, saw_sts, fuse_raw, speedbin);
++	printf("LAVENDER CPUFREQ: osm ver=%#x en=%#x pstate=%#x des=%u rbcpr=%#x gpll0_cfg=%#x osm_cfg=%#x\n",
++	    osm_ver, osm_en, osm_pst, osm_des, rbcpr_cb, gpll0_cf, osm_cf);
++	if (req == 1) {
++		if (!(rbcpr_cb & 0x80000000u)) {
++			printf("LAVENDER CPUFREQ: cprh ctl=%#x cpr_ctl=%#x corner0=%#x corner1=%#x\n",
++			    LAV_RD(cprh, 0x3aa0), LAV_RD(cprh, 0x4), LAV_RD(cprh, 0x3a00), LAV_RD(cprh, 0x3a04));
++		}
++		return 0;
++	}
++
++	/* Map requested target to Gold OPP row index (perfcl-speedbin1-v0 from lavender DTB) */
++	static const struct {
++		uint32_t mhz;
++		uint32_t freq_data;
++		uint32_t override_data;
++		uint32_t spare_data;
++		uint32_t vc;        /* 0-based virtual corner */
++		uint32_t mv;        /* conservative open-loop ceiling voltage in mV */
++	} lut[7] = {
++		{  300, 0x0004000fu, 0x01200020u, 1u, 0u,  724u },
++		{ 1113, 0x0404003au, 0x052e002eu, 1u, 1u,  724u },
++		{ 1401, 0x04040049u, 0x073a003au, 2u, 2u,  788u },
++		{ 1747, 0x0404005bu, 0x09480048u, 2u, 3u,  868u },
++		{ 1958, 0x04040066u, 0x0a510051u, 2u, 4u,  988u },
++		{ 2150, 0x04040070u, 0x0b590059u, 2u, 5u,  988u },
++		{ 2208, 0x04040073u, 0x0b5c005cu, 3u, 6u, 1068u },
++	};
++	uint32_t target = 3;  /* default safe 1747 MHz */
++	if (req <= 6) {
++		target = req;
++	} else if (req <= 1200) {
++		target = 1;
++	} else if (req <= 1500) {
++		target = 2;
++	} else if (req <= 1800) {
++		target = 3;
++	} else if (req <= 2000) {
++		target = 4;
++	} else if (req <= 2180) {
++		target = 5;
++	} else {
++		target = 6;
++	}
++	if (speedbin == 3 && target > 3) {
++		target = 3;
++	}
++
++	/* Step 1: Enable GCC_HMSS_RBCPR_CLK, ensure hmss_gpll0 = 300 MHz and osm_clk = 200 MHz */
++	if (rbcpr_cb & 0x80000000u) {
++		LAV_WR(gcc_rbcpr, 0x008, rbcpr_cb | 1u);
++		for (int i = 0; i < 1000 && (LAV_RD(gcc_rbcpr, 0x008) & 0x80000000u); i++) {
++			delay(1);
++		}
++	}
++	if ((LAV_RD(gcc_rbcpr, 0x060) & 0x71fu) != 0x103u) {
++		LAV_WR(gcc_rbcpr, 0x060, 0x103u);   /* GPLL0_OUT_MAIN / 2 = 300 MHz */
++		LAV_WR(gcc_rbcpr, 0x05c, 1u);
++		for (int i = 0; i < 1000 && (LAV_RD(gcc_rbcpr, 0x05c) & 1u); i++) {
++			delay(1);
++		}
++	}
++	if ((LAV_RD(apcs, 0x130) & 0x71fu) != 0x102u) {
++		LAV_WR(apcs, 0x130, 0x102u);        /* hmss_gpll0 / 1.5 = 200 MHz */
++		LAV_WR(apcs, 0x12c, 1u);
++		for (int i = 0; i < 1000 && (LAV_RD(apcs, 0x12c) & 1u); i++) {
++			delay(1);
++		}
++	}
++
++	/* Step 2: Program Gold CPRh (0x179c4000) in pure open-loop mode with DTB safe ceiling voltages */
++	/* base_volt = 400 mV (100 * 4 mV), step_volt = 4 mV; virtual corner 7 = 872 mV APM crossover */
++	static const uint32_t cprh_mv[8] = { 724u, 724u, 788u, 868u, 988u, 988u, 1068u, 872u };
++	for (uint32_t i = 0; i < 8; i++) {
++		uint32_t steps = (cprh_mv[i] > 400u) ? ((cprh_mv[i] - 400u + 3u) / 4u) : 0u;
++		if (steps > 255u) {
++			steps = 255u;
++		}
++		uint32_t creg = (steps & 0xffu) | ((steps & 0xffu) << 8) | (1u << 29) | (1u << 30);
++		LAV_WR(cprh, 0x3a00u + i * 4u, creg);
++	}
++	{
++		uint32_t mac = LAV_RD(cprh, 0x7f8u);
++		mac &= ~((0x1fu << 12) | (1u << 4) | (1u << 8) | (1u << 1) | (1u << 2));
++		mac |= (4u << 12);                  /* PMIC step = 4 mV, open-loop (HW_CLOSED_LOOP=0) */
++		LAV_WR(cprh, 0x7f8u, mac);
++		LAV_WR(cprh, 0x7a4u, (1u << 5) | 1u); /* SAW error step limit up=1 dn=1 */
++		uint32_t tmr = LAV_RD(cprh, 0x7a8u);
++		tmr = (tmr & ~(0x7ffu << 18)) | (34u << 18); /* voltage settling timer */
++		LAV_WR(cprh, 0x7a8u, tmr);
++		uint32_t hctl = LAV_RD(cprh, 0x3aa0u);
++		hctl &= ~((0x3ffu << 1) | (0xffu << 17) | (0xfu << 25) | 1u);
++		hctl |= (100u << 1) | (1u << 17) | (4u << 25) | 1u; /* base=400mV mult=4mV OSM_EN=1 */
++		LAV_WR(cprh, 0x3aa0u, hctl);
++		LAV_WR(cprh, 0x4u, LAV_RD(cprh, 0x4u) | 1u); /* CPR_CTL LOOP_EN */
++	}
++
++	/* Step 3: Populate Gold OSM 40-entry HW LUT (0x179c2000 + 0x1150 + i*0x20) */
++	for (uint32_t i = 0; i < 40; i++) {
++		uint32_t k = i < 7u ? i : 6u;
++		uint32_t off = i * 0x20u;
++		uint32_t vval = ((lut[k].vc & 0x3fu) << 16) | (lut[k].mv & 0xfffu);
++		LAV_WR(osm, 0x1150u + off, i);
++		LAV_WR(osm, 0x1154u + off, lut[k].freq_data);
++		LAV_WR(osm, 0x1158u + off, vval);
++		LAV_WR(osm, 0x115cu + off, lut[k].override_data);
++		LAV_WR(osm, 0x1164u + off, lut[k].spare_data);
++	}
++
++	/* Step 4: Program APM crossover & MEM-ACC virtual corners via SCM_IO_WRITE (0xC2000502) */
++	{
++		const uint64_t apm_vc = 4u, apm_pre = 3u, apm_xover = 7u;
++		LAV_WR(osm, 0x1048u, (uint32_t)apm_vc); /* SEQ_REG1_OFFSET */
++		static const struct { uint32_t reg_idx; uint32_t val; } scm_ops[] = {
++			{ 72u, (uint32_t)apm_xover },
++			{ 15u, (uint32_t)apm_vc },
++			{ 31u, (uint32_t)apm_pre },
++			{ 76u, 0x39u | ((uint32_t)apm_vc << 6) },
++			{ 55u, 1u }, { 56u, 2u }, { 57u, 5u }, { 58u, 6u },
++			{ 32u, 0x73u },
++		};
++		uint64_t scm_err = 0;
++		for (unsigned s = 0; s < sizeof(scm_ops) / sizeof(scm_ops[0]); s++) {
++			register uint64_t x0 __asm__("x0") = 0xc2000502ull; /* SMC64 atomic SCM_IO_WRITE */
++			register uint64_t x1 __asm__("x1") = 2ull;          /* 2 value args */
++			register uint64_t x2 __asm__("x2") = (uint64_t)osm_pa + 0x300ull + (uint64_t)scm_ops[s].reg_idx * 4ull;
++			register uint64_t x3 __asm__("x3") = scm_ops[s].val;
++			register uint64_t x4 __asm__("x4") = 0;
++			register uint64_t x5 __asm__("x5") = 0;
++			register uint64_t x6 __asm__("x6") = 0;
++			register uint64_t x7 __asm__("x7") = 0;
++			__asm__ volatile("smc #0"
++			    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++			    : : "memory");
++			if (x0 != 0 && scm_err == 0) {
++				scm_err = x0;
++			}
++		}
++		if (scm_err != 0) {
++			printf("LAVENDER CPUFREQ: scm_io_write returned %#llx (capping target <= 1747 MHz)\n",
++			    (unsigned long long)scm_err);
++			if (target > 3) {
++				target = 3;
++			}
++		}
++	}
++
++	/* Step 5: Enable OSM at current boot OPP (row 1 = 1113 MHz), then ramp smoothly to target */
++	if (!(LAV_RD(osm, 0x1004u) & 1u)) {
++		LAV_WR(osm, 0x1f10u, 1u);
++		delay(10);
++		LAV_WR(osm, 0x1004u, 1u);
++		delay(50);
++	}
++	for (uint32_t step = 2; step <= target; step++) {
++		LAV_WR(osm, 0x1f10u, step);
++		delay(250);
++	}
++
++	uint32_t new_l   = LAV_RD(pll, 0x4u) & 0xffu;
++	uint32_t new_pst = LAV_RD(osm, 0x1c00u);
++	uint32_t new_saw = LAV_RD(saw4, 0xc18u);
++	printf("LAVENDER CPUFREQ: Gold target row %u (%u MHz @ %u mV) -> PLL L=%u (~%u MHz) pstate=%#x saw_sts=%#x\n",
++	    target, lut[target].mhz, lut[target].mv, new_l, (new_l * 192u) / 10u, new_pst, new_saw);
++#undef LAV_RD
++#undef LAV_WR
++	return 0;
+ #else
+ 	int on = 1;
+ 	PE_parse_boot_argn("sweetcpufreq", &on, sizeof(on));
